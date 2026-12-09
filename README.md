@@ -247,6 +247,7 @@ These are available without installing anything:
 | `MEM INIT` | Run first-time initialization |
 | `MEM UPDATE` | Update `MEM.md` from `mem_update_url` and apply upgrade notes |
 | `MEM LINT` | Review the knowledge base |
+| `MEM GUARD` | Check the agent-credit guard on this machine and in the project's repositories; offer to install what is missing |
 | `MEM FORCE` | Re-anchor the session and report which MEM files were read and written |
 
 `MEM FORCE` is a modifier: it applies to the whole request regardless of where it appears, and can be combined with another command.
@@ -346,6 +347,7 @@ mem_remote_fail_policy: "stop"
 mem_update_url: "https://raw.githubusercontent.com/Ryadel/MEM/main/src/MEM.md"
 mem_upgrade_url: "https://raw.githubusercontent.com/Ryadel/MEM/main/MEM.upgrade.md"
 mem_manifest_url: "https://raw.githubusercontent.com/Ryadel/MEM/main/src/extensions/manifest.md"
+mem_guard_url: "https://raw.githubusercontent.com/Ryadel/MEM/main/src/guard/mem-guard.sh"
 mem_auto_update: true
 
 primary_stack: "auto-detect"
@@ -609,7 +611,17 @@ The lasting fix belongs to the project itself: a `.gitattributes` and an `.edito
 
 Coding assistants often sign their work: a `Co-authored-by:` trailer naming the model, a "Generated with" line at the end of a pull request description. MEM tells the agent not to, by default. With `agent_credit: false` nothing the agent writes into version control or publishes for the project — commit and tag messages, pull request descriptions, release notes, code comments — carries a line crediting an AI agent, model or tool, even when the agent's own tooling adds one by default.
 
-It is a setting rather than a fixed rule because some organisations require the opposite: if your policy is to disclose AI assistance, set `agent_credit: true` and document the form you want. Either way, an explicit request for a specific commit wins, trailers for people you name are untouched, and existing history is never rewritten.
+It is a setting rather than a fixed rule because some organisations require the opposite: if your policy is to disclose AI assistance, set `agent_credit: true` and document the form you want. Trailers for people are untouched, and existing history is never rewritten.
+
+### The guard
+
+A rule in a document did not stop agents from typing the trailer by hand, even with attribution switched off in their own settings. So since 1.4.2 MEM enforces it. One shell script, `mem-guard.sh`, published beside `MEM.md` and installed once per user account in `~/.mem/guard/`, sets up several layers, so that no single agent's goodwill is needed:
+
+- **Git hooks** in every repository you work in with MEM: `commit-msg` refuses a message that credits an AI agent, model or tool, and `pre-push` refuses outgoing commits and annotated tags that do. They work whichever agent, editor or tool makes the commit. A hook your repository already has (Husky, Lefthook, pre-commit…) keeps running, and MEM never sets a global `core.hooksPath`, which would silence your repositories' own hooks. A git template makes repositories you create or clone later get the hooks too.
+- **Agent hooks** in Claude Code, Codex, Factory Droid, Qwen Code, Cursor, OpenCode and Kilo Code: the command is refused before it runs, and so are `--no-verify` and any attempt to change or remove the hooks. At the start of every session a check installs the hooks in the current repository when they are missing and reports anything else missing.
+- **Instructions**: the rule at the top of each agent's global instruction file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, …) and of the instruction files your project already has, a note in every Claude Code project memory, and Claude Code's own attribution settings switched off.
+
+The installation asks once, says which files it changes, backs up every settings file before merging into it, and changes nothing that is already in place. `MEM GUARD` checks everything and offers to fix what is missing; updating MEM updates the guard. The git hooks only refuse trailers that name an AI, so a colleague's co-author line still goes through — when you add it yourself, since agents add no co-author lines at all. Projects with `agent_credit: true` get no git hooks. You can always bypass a hook yourself with `--no-verify`: the guard binds agents, not you.
 
 One thing does not depend on the setting: the agent commits and pushes as you. It uses the name and email git is configured with and the credentials already set up for the remote, and never passes an `--author`, overrides `user.name` or `user.email`, or brings its own token. Disclosure, where you want it, is a line in the message, not a different author; only an explicit instruction from you, such as a dedicated bot account, changes that.
 

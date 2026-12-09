@@ -139,6 +139,87 @@ hops for a later session. Apply a prose hop **against the installed versions**:
    versions, and its recorded results are skipped.
 5. **Report** — the daily log line defined in `MEM.md`.
 
+## 1.4.1 -> 1.4.2
+
+### Summary
+
+"Agent credit guard". `agent_credit: false` is enforced, not only stated: `mem-guard.sh`, published beside `MEM.md`
+at `mem_guard_url`, installs git hooks, agent hooks and instruction blocks that refuse a line crediting an AI agent,
+model or tool. See "Agent credit" and "Agent credit guard" in `MEM.md`.
+
+### Required actions
+
+- Replace `MEM.md` with version 1.4.2, then run the steps below as described in "Running an upgrade".
+- Add `mem_guard_url` to `MEM.config.md` only if the project already lists the other URLs explicitly; the default
+  applies otherwise.
+
+### Configuration changes
+
+- Added `mem_guard_url`, default `https://raw.githubusercontent.com/Ryadel/MEM/main/src/guard/mem-guard.sh`.
+
+### Steps
+
+#### core/1.4.2/guard-script — Fetch the guard
+
+- **scope**: host
+- **applies if**: `~/.mem/guard/mem-guard.sh` is missing, or its `MEM_GUARD_VERSION` differs from `MEM.md`'s version
+- **done when**: it exists, and `sh ~/.mem/guard/mem-guard.sh version` prints `MEM.md`'s version
+- **asks**: no
+- **action**: download `mem_guard_url` to a temporary file under `~/.mem/guard/`, check that it starts with `#!/bin/sh`
+  and that its `MEM_GUARD_VERSION=` line carries `MEM.md`'s version, then move it to `~/.mem/guard/mem-guard.sh`
+  with `LF` line endings. When the download fails, the result is `failed` with the reason, and no file is replaced.
+- **verify**: `sh ~/.mem/guard/mem-guard.sh version` prints `mem-guard` followed by `MEM.md`'s version.
+
+#### core/1.4.2/guard-machine — Install the guard on this machine
+
+- **scope**: host
+- **applies if**: always
+- **done when**: `sh ~/.mem/guard/mem-guard.sh check --machine` exits 0
+- **after**: core/1.4.2/guard-script
+- **asks**: yes
+- **action**: show what `install-machine` changes — `init.templateDir` in the global git configuration (only when not
+  set already; otherwise the hooks go into the template that is set), the hook settings of each client installed
+  (Claude Code `settings.json`, Codex `hooks.json`, Factory Droid, Qwen Code, Cursor `hooks.json`, the OpenCode and
+  Kilo Code plugins), each client's global instruction file, the notes in Claude Code's project memories — and, after
+  approval, run `sh ~/.mem/guard/mem-guard.sh install-machine`. A client's hooks file that is not valid JSON, or a
+  machine without Python 3, is reported, and that client's hooks are added by hand as "Agent credit guard" describes.
+  Remove hand-made hooks and instruction lines that did the same job, after showing them, once the guard's are in
+  place. Codex asks the user to trust a new hook (`/hooks`): say so.
+- **verify**: `sh ~/.mem/guard/mem-guard.sh check --machine` exits 0.
+
+#### core/1.4.2/guard-repositories — Install the git hooks in this checkout
+
+- **scope**: checkout
+- **applies if**: no `MEM.config.md` of the repository sets `agent_credit: true`
+- **done when**: `sh ~/.mem/guard/mem-guard.sh check <repository>...` reports `ok` for the git hooks of each repository
+- **after**: core/1.4.2/guard-script
+- **asks**: no
+- **blocked if**: a repository's hooks folder is versioned in its working tree (local `core.hooksPath`): adding the
+  guard there changes the project for everyone, so the user decides
+- **action**: run `sh ~/.mem/guard/mem-guard.sh install-repo` on the repository containing `KB_ROOT` and on every other
+  repository of the project — the code repositories of a `mem-workspace` layout included. Hooks already there keep
+  running.
+- **verify**: the check reports `ok` for each repository, and a test message crediting an AI is refused:
+  `printf 'x\n\nGenerated with Claude Code\n' > <tmp> && sh <hooks>/mem-guard.sh commit-msg <tmp>` exits 1.
+
+#### core/1.4.2/guard-project-files — Put the rule in the project's instruction files
+
+- **scope**: project
+- **applies if**: the repository has one of `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `QWEN.md`,
+  `.github/copilot-instructions.md`, `.windsurfrules` or a `.cursor/rules/` folder, and no `MEM.config.md` sets
+  `agent_credit: true`
+- **done when**: each of them carries the guard's rule block at its top
+- **asks**: yes
+- **action**: run `sh ~/.mem/guard/mem-guard.sh install-project`, show the diff, and commit it with the knowledge base
+  changes of the upgrade.
+- **verify**: `sh ~/.mem/guard/mem-guard.sh check` reports no missing rule.
+
+### Verification
+
+- `MEM.md` reports 1.4.2.
+- `sh ~/.mem/guard/mem-guard.sh check` exits 0, or lists only what the user declined or what is blocked.
+- `MEM.upgrades.md` records `core/1.4.2/guard-project-files`; the host ledger records the host and checkout steps.
+
 ## 1.4.0 -> 1.4.1
 
 ### Summary

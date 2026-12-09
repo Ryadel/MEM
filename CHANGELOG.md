@@ -4,6 +4,37 @@ All notable MEM changes are documented in this file.
 
 MEM uses `MAJOR.MINOR.BUILD` versioning. Version-to-version migration steps are documented in [MEM.upgrade.md](MEM.upgrade.md).
 
+## 1.4.2 - 2026-12-09
+
+"Agent credit guard".
+
+### Added
+
+- **Agent credit guard** (`src/guard/mem-guard.sh`, POSIX shell, versioned with `MEM.md`): enforces `agent_credit:
+  false` instead of only stating it. Installed once per user account in `~/.mem/guard/`: `commit-msg` and `pre-push`
+  hooks in each repository, chained with the hooks already there, and in a git template (`init.templateDir`) for
+  repositories created or cloned later — never a global `core.hooksPath`; pre-command hooks that refuse a commit, tag,
+  push or pull request command crediting an AI, any co-author trailer, `--no-verify` and tampering with the hooks
+  (Claude Code, Codex, Factory Droid, Qwen Code, Cursor, OpenCode, Kilo Code); a session-start check and a per-prompt
+  reminder; the rule at the top of each client's global instruction file and of the project's own instruction files;
+  a note in every Claude Code project memory; Claude Code's `attribution` emptied and `includeCoAuthoredBy: false`.
+  Settings files are merged, backed up and left alone when current. A repository with `agent_credit: true` gets no
+  git hooks.
+- `MEM GUARD`: checks the guard on the machine and in the project's repositories, and offers to install what is
+  missing.
+
+### Changed
+
+- **Agent credit**: an absolute rule — the message is read again before every commit, tag or pull request; session
+  links count as credit lines; a user who wants a credit line in a specific commit makes it, since the guard refuses
+  it from an agent; agents add no co-author trailers at all.
+- Bootstrap rules: the session check runs at session start.
+- Updating MEM refreshes the guard when its version changed; initialization installs it; `MEM LINT` runs its check.
+
+### Configuration
+
+- Added `mem_guard_url`.
+
 ## 1.4.1 - 2026-11-14
 
 ### Changed

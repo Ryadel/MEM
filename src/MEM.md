@@ -1,6 +1,6 @@
 # [MEM: Markdown Embedded Memory](https://github.com/Ryadel/MEM)
 
-MEM version: 1.4.1
+MEM version: 1.4.2
 
 This file is the LLM agent's bootstrap memory for this project. The terms `MEM`, `MEM.md`, project context, and project memory all refer to this file. When asked to read, use, load, or apply any of them, treat this file as persistent operating context for the current session.
 
@@ -26,7 +26,9 @@ The agent **must**:
 4. use the knowledge base under `KB_ROOT` as the project's persistent technical memory;
 5. update the knowledge base when meaningful, durable project knowledge is discovered or produced;
 6. inspect the actual source code before making implementation claims;
-7. read the machine base before relying on, or denying, the presence of a runtime or tool — see "Machine base".
+7. read the machine base before relying on, or denying, the presence of a runtime or tool — see "Machine base";
+8. at session start, make sure the agent-credit guard ran its session check, and report what it found — see "Agent
+   credit guard". Never credit an AI agent, model or tool in a commit, tag or pull request — see "Agent credit".
 
 ## Core principle
 
@@ -57,6 +59,7 @@ mem_remote_fail_policy: "stop"
 mem_update_url: "https://raw.githubusercontent.com/Ryadel/MEM/main/src/MEM.md"
 mem_upgrade_url: "https://raw.githubusercontent.com/Ryadel/MEM/main/MEM.upgrade.md"
 mem_manifest_url: "https://raw.githubusercontent.com/Ryadel/MEM/main/src/extensions/manifest.md"
+mem_guard_url: "https://raw.githubusercontent.com/Ryadel/MEM/main/src/guard/mem-guard.sh"
 mem_auto_update: true
 
 primary_stack: "auto-detect"
@@ -128,6 +131,11 @@ When the user asks to `update MEM`, the agent **must** update the local `MEM.md`
 Preserve project-specific configuration in `MEM.config.md`; do not overwrite `MEM.config.md` unless explicitly requested.
 
 After updating `MEM.md`, report the previous version, the new version when available, and whether the update succeeded. If the update cannot be completed, leave the existing `MEM.md` unchanged and report the failure.
+
+The agent-credit guard, `mem-guard.sh`, is published beside `MEM.md` and versioned with it. After a successful update
+the agent **must** compare the version in `~/.mem/guard/mem-guard.sh` with the new `MEM.md`; when they differ, fetch
+the script from `mem_guard_url` and run its `install` again — see "Agent credit guard". It rewrites only its own
+hooks, copies and blocks.
 
 Extensions listed in the manifest are updated from it, not from `mem_update_url`, which carries `MEM.md` alone. Updating `MEM.md` therefore leaves extensions untouched until their own base-layer files are written from the manifest. Their versions are checked separately — see "Checking extension versions" — and extensions new to the manifest are offered as described in "Offering the catalogue".
 
@@ -558,12 +566,13 @@ The OS account bounds everything local; the git identity bounds nothing.
     projects.md                  checkouts seen on this machine
     checkouts/<checkout>.md      local data of one checkout: sibling repository locations, path overrides
     locks/                       locks for files outside ~/.mem
+  guard/                         the agent-credit guard: mem-guard.sh, git-template/, backups/
   <extension-id>/                extension runtime state
 ```
 
 Files are created when first needed. A missing `~/.mem/` is a normal state: the project works without it, probing
 instead. `~/.mem/` **may** be synced between one person's machines, since each machine reads and writes only its own
-`hosts/<hostname>/`; `<extension-id>/` folders are machine state and **must not** be synced. `~/.mem/user.md` is
+`hosts/<hostname>/`; `<extension-id>/` folders and `guard/` are machine state and **must not** be synced. `~/.mem/user.md` is
 reserved for a later release.
 
 At session start, when `hosts/<hostname>/` exists, the agent **should** refresh this checkout's row in
@@ -830,9 +839,11 @@ These are available without any extension, because they must answer on a bare in
 | `MEM INIT` | none | Run first-time initialization |
 | `MEM UPDATE` | none | Update `MEM.md` from `mem_update_url`, apply upgrade notes, then check extension versions — all as described in "Updating MEM" and "Checking extension versions" |
 | `MEM LINT` | optional path | Review the knowledge base as described in "Linting the knowledge base" |
+| `MEM GUARD` | none | Run the agent-credit guard's `check` for this machine and the project's repositories and report it; when something is missing, propose `install` and run it after confirmation — see "Agent credit guard" |
 | `MEM FORCE` | none | Modifier — see below |
 
-All core commands are read-only except `INIT` and `UPDATE`, whose write scope is defined by their own sections.
+All core commands are read-only except `INIT`, `UPDATE` and `GUARD`, whose write scope is defined by their own
+sections.
 
 ## `MEM FORCE`
 
@@ -999,14 +1010,16 @@ it. When writing a text file, the agent **must**:
 
 With `agent_credit: false`, the default, the agent **must not** add any line crediting an AI agent, model or
 tool to what it writes into version control or publishes for the project: no `Co-authored-by:` or other trailer
-naming the agent, no "Generated with" line, no assistant signature — in commit and tag messages, pull or merge
-request descriptions, release notes, or code comments.
+naming the agent, no "Generated with" line, no assistant signature, no session link — in commit and tag messages,
+pull or merge request titles and descriptions, release notes, or code comments. The rule is absolute: before every
+commit, tag or pull request the agent reads the message again and removes such a line.
 
 - This holds when the agent's own tooling suggests or defaults to such a line. A tool default is not a user
   instruction; this setting is the project's answer to it.
-- An explicit user request for such a line in a specific commit is honored, per the precedence in
-  "Configuration".
-- Trailers crediting a person the user names are unaffected.
+- The agent-credit guard, below, enforces it. A user who wants such a line in a specific commit makes that commit
+  themselves; the guard refuses it from an agent.
+- A trailer crediting a person is not a credit to an agent, and the git hooks let it through. The agent hooks refuse
+  every co-author trailer in an agent's command, so the user adds those.
 - Existing history is never rewritten to remove such lines.
 
 With `agent_credit: true`, the agent **may** add them, in the form the project documents. Projects that must
@@ -1018,6 +1031,60 @@ agent — no `--author`, no `-c user.name` or `-c user.email`, no `GIT_AUTHOR_*`
 edit to git configuration — and **must not** introduce other credentials for a push. Disclosure, where wanted, is
 a credit line, never a different author. Only an explicit user instruction, such as a dedicated bot account,
 changes this. Commit signing is left as configured.
+
+### Agent credit guard
+
+A written rule is not enough: tools add credit lines by default, and agents have typed them by hand with
+attribution switched off in their settings and the rule in their instructions. MEM therefore enforces
+`agent_credit: false` with checks that refuse the line, whichever agent writes it. They live in one POSIX shell
+script, `mem-guard.sh`, published beside this file at `mem_guard_url` with the same version and installed once per OS
+account as `~/.mem/guard/mem-guard.sh`.
+
+| Layer | What it does | Where |
+|---|---|---|
+| git hooks | `commit-msg` refuses a message crediting an AI agent, model or tool; `pre-push` refuses outgoing commits and annotated tags that do, among those made by this user (`user.email`) after the guard was installed there — older history and others' commits are never judged. A hook already present keeps running: a shell hook gets the guard's lines at its top, any other is renamed `<hook>.mem-chained` and run after the check | each repository, in the hooks folder git uses (`git rev-parse --git-path hooks`), with a copy of the script |
+| git template | the same hooks for repositories created or cloned later, through `init.templateDir` | the machine |
+| agent hooks | before a shell command runs (only the command is read, so editing files is never refused): refuse a commit, tag, push or pull request command that credits an AI or carries any co-author trailer, `--no-verify`, changes to `core.hooksPath` or `init.templateDir`, and changing or deleting the guard's hooks. At session start: the session check. At each prompt: the rule. Claude Code, Codex, Factory Droid, Qwen Code, Cursor, OpenCode and Kilo Code | the machine, for each client installed |
+| instructions | the rule at the top of each client's global instruction file — `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `QWEN.md`, a Cursor rule, Windsurf's global rules — and of the instruction files a project already has; a note in every Claude Code project memory; Claude Code's `attribution` emptied and `includeCoAuthoredBy: false` | the machine; the project |
+
+The guard never sets `core.hooksPath`: set globally, it silences every repository's own hooks, and hook managers
+refuse to install under it. Where a repository's hooks folder is versioned in its working tree, the guard writes
+nothing there, since that would change the project for everyone: it reports it, and the agent asks the user. A
+repository whose `MEM.config.md` sets `agent_credit: true` gets no git hooks; the agent hooks are per machine and
+apply everywhere.
+
+The agent **must**:
+
+- at session start, when no client hook ran the session check, run it:
+  `sh ~/.mem/guard/mem-guard.sh session-check < /dev/null`. It installs the current repository's git hooks when they
+  are missing and reports anything else missing; tell the user, and with their approval run
+  `sh ~/.mem/guard/mem-guard.sh install`. When `~/.mem/guard/mem-guard.sh` does not exist, say so and propose the
+  installation;
+- when a commit, tag or command is refused, remove the line and try again — never work around the refusal;
+- never bypass or weaken the guard: no `--no-verify`, no `core.hooksPath`, no edits to its hooks, to the clients'
+  hook settings or to its blocks, no `uninstall-repo`. Removing it is the user's decision;
+- check a pull request or release body kept in a file with `sh ~/.mem/guard/mem-guard.sh scan <file>` before using it.
+
+Installing:
+
+- `install` — the machine, then the current repository. Run at initialization and by the 1.4.2 upgrade, after one
+  confirmation naming what it changes: `~/.mem/guard/`, `init.templateDir` in the global git configuration, the
+  clients' hook settings and global instruction files, Claude Code's project memories, the repository's hooks. It
+  backs up every settings file it changes under `~/.mem/guard/backups/`, merges instead of overwriting, and changes
+  nothing that is already current. Python 3 merges the clients' JSON settings; without it, the script names the
+  files, and the agent adds by hand, as hook commands of the form `"<absolute sh>" "<home>/.mem/guard/mem-guard.sh"
+  <sub> --client <id>`: `agent-hook` before each tool or shell command (Claude Code: `PreToolUse`, matcher
+  `Bash|PowerShell`), `session-check` at `SessionStart`, `reminder` at `UserPromptSubmit`; Cursor takes only
+  `agent-hook`, as a `beforeShellExecution` hook.
+- `install-repo <path>...` — the other repositories of a workspace (`mem-workspace`) or of this project.
+- `install-project` — the rule at the top of the project's own instruction files (`CLAUDE.md`, `AGENTS.md`,
+  `GEMINI.md`, `QWEN.md`, `.github/copilot-instructions.md`, `.windsurfrules`, `.cursor/rules/`), only those that
+  exist. They are tracked: commit the change.
+- `check [<repository>...]` — what is missing, on the machine and in each repository; `MEM GUARD` runs it.
+
+A person can still bypass the git hooks with `--no-verify`: the guard binds agents, and a person's own commit is
+theirs. An agent's file-editing tools could still change a hook or a client's settings; the session check reports it
+and reinstalls the repository's hooks.
 
 ## Agent temporary files
 
@@ -1125,7 +1192,8 @@ Periodically, or on user request (`Review and lint the project knowledge base.`)
   knowledge base": in operative pages, propose a rewrite or a move to the machine base; in historical pages, list the
   hits as information only;
 - text files, per "Text file conventions": run the check again, report what changed since the state recorded in
-  `conventions/coding-style.md`, and propose the normalization only as that section allows.
+  `conventions/coding-style.md`, and propose the normalization only as that section allows;
+- the agent-credit guard: run its `check` and report what is missing, per "Agent credit guard".
 
 If `ask_before_large_reorganization` is enabled, ask before broad restructuring, mass renames, or large rewrites.
 
@@ -1161,6 +1229,8 @@ Propose a `project_id` for `MEM.config.md` — a short slug of the repository or
 The machine base is not created here: it is created when first needed.
 
 Run the check in "Text file conventions", record its outcome, and propose the normalization when that section says to.
+
+Install the agent-credit guard, or check it when this machine already has it, as "Agent credit guard" describes.
 
 Then, unless `extensions_enabled` is false, offer the catalogue as described in "Offering the catalogue".
 
