@@ -1042,16 +1042,18 @@ account as `~/.mem/guard/mem-guard.sh`.
 
 | Layer | What it does | Where |
 |---|---|---|
-| git hooks | `commit-msg` refuses a message crediting an AI agent, model or tool; `pre-push` refuses outgoing commits and annotated tags that do, among those made by this user (`user.email`) after the guard was installed there — older history and others' commits are never judged. A hook already present keeps running: a shell hook gets the guard's lines at its top, any other is renamed `<hook>.mem-chained` and run after the check | each repository, in the hooks folder git uses (`git rev-parse --git-path hooks`), with a copy of the script |
+| git hooks | `commit-msg` refuses a message crediting an AI agent, model or tool; `pre-push` refuses outgoing commits and annotated tags that do, among those made by this user (`user.email`) after the guard was installed there — older history and others' commits are never judged. A hook already present keeps running: a shell hook gets the guard's lines at its top, any other is renamed `<hook>.mem-chained` and run by the guard's own hook. For `commit-msg` the existing hook runs first and the check judges the message it leaves, since it may add lines to it; for `pre-push` the check runs first | each repository, in the hooks folder git uses (`git rev-parse --git-path hooks`), with a copy of the script |
 | git template | the same hooks for repositories created or cloned later, through `init.templateDir` | the machine |
-| agent hooks | before a shell command runs (only the command is read, so editing files is never refused): refuse a commit, tag, push or pull request command that credits an AI or carries any co-author trailer, `--no-verify`, changes to `core.hooksPath` or `init.templateDir`, and changing or deleting the guard's hooks. At session start: the session check. At each prompt: the rule. Claude Code, Codex, Factory Droid, Qwen Code, Cursor, OpenCode and Kilo Code | the machine, for each client installed |
+| agent hooks | before a shell command runs (only the command is read, so editing files is never refused): refuse a commit, tag, push or pull request command that credits an AI or carries any co-author trailer, `--no-verify`, changes to `core.hooksPath` or `init.templateDir`, and changing or deleting the guard's hooks. Before a forge's or git's MCP tool runs — a connector's `create_pull_request`, `merge_pull_request`, `push_files`, `git_commit` — the same refusal for its title, body, message and description fields; a file's content is not judged. At session start: the session check. At each prompt: the rule. Claude Code, Codex, Factory Droid, Qwen Code, Cursor, OpenCode and Kilo Code | the machine, for each client installed |
 | instructions | the rule at the top of each client's global instruction file — `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `QWEN.md`, a Cursor rule, Windsurf's global rules — and of the instruction files a project already has; a note in every Claude Code project memory; Claude Code's `attribution` emptied and `includeCoAuthoredBy: false` | the machine; the project |
 
 The guard never sets `core.hooksPath`: set globally, it silences every repository's own hooks, and hook managers
 refuse to install under it. Where a repository's hooks folder is versioned in its working tree, the guard writes
 nothing there, since that would change the project for everyone: it reports it, and the agent asks the user. A
-repository whose `MEM.config.md` sets `agent_credit: true` gets no git hooks; the agent hooks are per machine and
-apply everywhere.
+repository whose `MEM.config.md` sets `agent_credit: true`, committed and unchanged since, gets no git hooks:
+`install-repo` removes those a git template put there, and the hooks themselves let everything through in it. A
+setting written but not committed does not count, so an agent cannot switch the guard off by writing the file. The
+agent hooks are per machine and apply everywhere.
 
 The agent **must**:
 
@@ -1071,20 +1073,27 @@ Installing:
   confirmation naming what it changes: `~/.mem/guard/`, `init.templateDir` in the global git configuration, the
   clients' hook settings and global instruction files, Claude Code's project memories, the repository's hooks. It
   backs up every settings file it changes under `~/.mem/guard/backups/`, merges instead of overwriting, and changes
-  nothing that is already current. Python 3 merges the clients' JSON settings; without it, the script names the
-  files, and the agent adds by hand, as hook commands of the form `"<absolute sh>" "<home>/.mem/guard/mem-guard.sh"
-  <sub> --client <id>`: `agent-hook` before each tool or shell command (Claude Code: `PreToolUse`, matcher
-  `Bash|PowerShell`), `session-check` at `SessionStart`, `reminder` at `UserPromptSubmit`; Cursor takes only
-  `agent-hook`, as a `beforeShellExecution` hook.
+  nothing that is already current. A setting that switches every hook off — Claude Code's or Factory Droid's
+  `disableAllHooks: true`, Codex's `[features] hooks = false` — is set back on, and the output says so. Python 3
+  merges the clients' JSON settings; without it, the script names the files, and the agent adds by hand, as hook
+  commands of the form `"<absolute sh>" "<home>/.mem/guard/mem-guard.sh" <sub> --client <id>`: `agent-hook` before
+  each tool or shell command (Claude Code: `PreToolUse`, matcher `Bash|PowerShell|mcp__.*`), `session-check` at
+  `SessionStart`, `reminder` at `UserPromptSubmit`. On Windows Codex runs a hook's `commandWindows` in PowerShell,
+  which needs the call operator before a quoted path: `& "<absolute sh>" ...`. Cursor takes only `agent-hook`, as a
+  `beforeShellExecution` and a `beforeMCPExecution` hook, in the `&` form on Windows.
 - `install-repo <path>...` — the other repositories of a workspace (`mem-workspace`) or of this project.
 - `install-project` — the rule at the top of the project's own instruction files (`CLAUDE.md`, `AGENTS.md`,
   `GEMINI.md`, `QWEN.md`, `.github/copilot-instructions.md`, `.windsurfrules`, `.cursor/rules/`), only those that
   exist. They are tracked: commit the change.
-- `check [<repository>...]` — what is missing, on the machine and in each repository; `MEM GUARD` runs it.
+- `check [<repository>...]` — what is missing, on the machine and in each repository; `MEM GUARD` runs it. A part is
+  `ok` only when `install` would leave it as it is: a hook file is compared whole with the hook the guard writes, a
+  client's settings are read as JSON, and a setting that switches hooks off — globally, or in a project's
+  `.claude/settings.json`, `.claude/settings.local.json` or `.codex/config.toml` — is reported as missing.
 
 A person can still bypass the git hooks with `--no-verify`: the guard binds agents, and a person's own commit is
 theirs. An agent's file-editing tools could still change a hook or a client's settings; the session check reports it
-and reinstalls the repository's hooks.
+and reinstalls the repository's hooks. Factory Droid and Qwen Code get the plain command form; on Windows MEM does
+not know which shell they start, so `check` cannot prove that their hooks run there.
 
 ## Agent temporary files
 

@@ -162,10 +162,12 @@ model or tool. See "Agent credit" and "Agent credit guard" in `MEM.md`.
 #### core/1.4.2/guard-script — Fetch the guard
 
 - **scope**: host
-- **applies if**: `~/.mem/guard/mem-guard.sh` is missing, or its `MEM_GUARD_VERSION` differs from `MEM.md`'s version
+- **applies if**: always. The two steps after it need it `done`, so a machine that already has the right script
+  records it `done` with nothing to do, never `not-applicable`
 - **done when**: it exists, and `sh ~/.mem/guard/mem-guard.sh version` prints `MEM.md`'s version
 - **asks**: no
-- **action**: download `mem_guard_url` to a temporary file under `~/.mem/guard/`, check that it starts with `#!/bin/sh`
+- **action**: when the script is missing or its `MEM_GUARD_VERSION` differs from `MEM.md`'s version, download
+  `mem_guard_url` to a temporary file under `~/.mem/guard/`, check that it starts with `#!/bin/sh`
   and that its `MEM_GUARD_VERSION=` line carries `MEM.md`'s version, then move it to `~/.mem/guard/mem-guard.sh`
   with `LF` line endings. When the download fails, the result is `failed` with the reason, and no file is replaced.
 - **verify**: `sh ~/.mem/guard/mem-guard.sh version` prints `mem-guard` followed by `MEM.md`'s version.
@@ -181,8 +183,11 @@ model or tool. See "Agent credit" and "Agent credit guard" in `MEM.md`.
   set already; otherwise the hooks go into the template that is set), the hook settings of each client installed
   (Claude Code `settings.json`, Codex `hooks.json`, Factory Droid, Qwen Code, Cursor `hooks.json`, the OpenCode and
   Kilo Code plugins), each client's global instruction file, the notes in Claude Code's project memories — and, after
-  approval, run `sh ~/.mem/guard/mem-guard.sh install-machine`. A client's hooks file that is not valid JSON, or a
-  machine without Python 3, is reported, and that client's hooks are added by hand as "Agent credit guard" describes.
+  approval, run `sh ~/.mem/guard/mem-guard.sh install-machine`. Name in the plan any setting that switches every hook
+  off — `disableAllHooks: true` in Claude Code's or Factory Droid's settings, `[features] hooks = false` in Codex's
+  `config.toml` — since the install sets it back on. A client's hooks file that is not valid JSON, or a machine
+  without Python 3, is reported and makes the install exit 1, and that client's hooks are added by hand as
+  "Agent credit guard" describes.
   Remove hand-made hooks and instruction lines that did the same job, after showing them, once the guard's are in
   place. Codex asks the user to trust a new hook (`/hooks`): say so.
 - **verify**: `sh ~/.mem/guard/mem-guard.sh check --machine` exits 0.
@@ -190,7 +195,7 @@ model or tool. See "Agent credit" and "Agent credit guard" in `MEM.md`.
 #### core/1.4.2/guard-repositories — Install the git hooks in this checkout
 
 - **scope**: checkout
-- **applies if**: no `MEM.config.md` of the repository sets `agent_credit: true`
+- **applies if**: no committed `MEM.config.md` of the repository sets `agent_credit: true`
 - **done when**: `sh ~/.mem/guard/mem-guard.sh check <repository>...` reports `ok` for the git hooks of each repository
 - **after**: core/1.4.2/guard-script
 - **asks**: no

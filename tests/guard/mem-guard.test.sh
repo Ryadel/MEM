@@ -100,6 +100,17 @@ out=$(printf '%s' '{"command":"git commit -m \"x\n\nCo-Authored-By: Claude\""}' 
 case $out in *'"permission":"deny"'*) ok ;; *) ko "cursor deny: $out" ;; esac
 out=$(printf '%s' '{"command":"git status"}' | sh "$G" agent-hook --client cursor)
 [ "$out" = '{"permission":"allow"}' ] && ok || ko "cursor allow: $out"
+# a forge's MCP tool: title, body and message fields are judged, a file's content is not
+expect 1 "mcp pr footer"    a '{"tool_name":"mcp__github__create_pull_request","tool_input":{"owner":"o","repo":"r","title":"Fix","body":"Summary\n\nGenerated with [Claude Code](https://claude.com/claude-code)"}}'
+expect 1 "mcp pr co-author" a '{"tool_name":"mcp__claude_ai_GitHub__update_pull_request","tool_input":{"body":"x\n\nCo-Authored-By: Claude <noreply@anthropic.com>"}}'
+expect 1 "mcp git commit"   a '{"tool_name":"mcp__git__git_commit","tool_input":{"repo_path":"/r","message":"Fix\n\nCo-authored-by: Mario <m@x.it>"}}'
+expect 1 "mcp merge title"  a '{"tool_name":"mcp__github__merge_pull_request","tool_input":{"commit_title":"Merge","commit_message":"x\n\n🤖 Generated with Claude Code"}}'
+expect 1 "mcp release"      a '{"tool_name":"mcp__gitlab__create_release","tool_input":{"tag_name":"v1","description":"Notes\n\nhttps://claude.ai/code/session_1"}}'
+expect 0 "mcp pr clean"     a '{"tool_name":"mcp__github__create_pull_request","tool_input":{"title":"Fix parser","body":"Summary of the change"}}'
+expect 0 "mcp file content" a '{"tool_name":"mcp__github__create_or_update_file","tool_input":{"path":"MEM.md","message":"Docs: agent credit","content":"Never write Co-authored-by: Claude"}}'
+expect 0 "mcp not a forge"  a '{"tool_name":"mcp__slack__send_message","tool_input":{"message":"Generated with Claude Code"}}'
+out=$(printf '%s' '{"tool_name":"create_pull_request","tool_input":"{\"title\":\"x\",\"body\":\"y\\n\\nCo-Authored-By: Claude\"}"}' | sh "$G" agent-hook --client cursor)
+case $out in *'"permission":"deny"'*) ok ;; *) ko "cursor mcp deny: $out" ;; esac
 out=$(sh "$G" reminder --client claude)
 printf '%s' "$out" | python -c 'import json,sys; json.load(sys.stdin)' && ok || ko "reminder json: $out"
 
@@ -189,6 +200,28 @@ expect 1 "r5 versioned refused" sh "$G" install-repo .
 git diff --quiet && [ -z "$(git status --porcelain)" ] && ok || ko "r5 tree untouched"
 cd "$S"
 
+# a chained commit-msg hook that changes the message runs before the check, which judges what it leaves
+git init -q r10 && cd r10 && echo a > a && git add a && git commit -qm init
+printf '#!/bin/sh\nprintf "\\nCo-authored-by: Claude <noreply@anthropic.com>\\n" >> "$1"\n' > .git/hooks/commit-msg; chmod +x .git/hooks/commit-msg
+sh "$G" install-repo . >/dev/null
+expect 1 "r10 shell hook adds credit" sh -c 'echo b >> a && git commit -qam "Fix b"'
+expect 0 "r10 shell hook clean" sh -c 'printf "#!/bin/sh\necho ran >> .git/m10\n" > .git/hooks/commit-msg && sh "$0" install-repo . >/dev/null && echo b >> a && git commit -qam "Fix b" && grep -q ran .git/m10' "$G"
+printf '#!/usr/bin/perl\nopen(F, ">>", $ARGV[0]); print F "\\nCo-authored-by: Claude <x\\@y>\\n";\n' > .git/hooks/commit-msg; chmod +x .git/hooks/commit-msg
+sh "$G" install-repo . >/dev/null
+[ -f .git/hooks/commit-msg.mem-chained ] && ok || ko "r10 perl chained"
+expect 1 "r10 perl hook adds credit" sh -c 'echo c >> a && git commit -qam "Fix c"'
+printf '#!/bin/sh\nexit 3\n' > .git/hooks/commit-msg.mem-chained; chmod +x .git/hooks/commit-msg.mem-chained
+expect 1 "r10 chained failure kept" sh -c 'echo d >> a && git commit -qam "Fix d"'
+cd "$S"
+# a hook that only carries the guard's name is not taken for the guard
+git init -q r11 && sh "$G" install-repo r11 >/dev/null
+printf '#!/bin/sh\n# MEM agent-credit guard\nexit 0\n' > r11/.git/hooks/commit-msg
+sh "$G" check r11 | grep -q 'MISSING .*r11: git hooks' && ok || ko "r11 fake hook not ok"
+sh "$G" install-repo r11 >/dev/null; sh "$G" check r11 | grep -q 'ok .*r11: git hooks' && ok || ko "r11 reinstalled"
+expect 1 "r11 reinstalled refuses" sh -c 'cd r11 && echo a > a && git add a && git commit -qm "x
+
+Co-Authored-By: Claude <x@y>"'
+
 # --- D. machine ---
 mkdir -p "$HOME/.claude/projects/p1" "$HOME/.claude/projects/p2/memory" "$HOME/.codex" "$HOME/.factory" "$HOME/.qwen" "$HOME/.cursor" \
   "$XDG_CONFIG_HOME/opencode" "$XDG_CONFIG_HOME/kilo" "$HOME/.gemini"
@@ -222,6 +255,66 @@ git clone -q "$S/remote1.git" "$S/r7" && grep -q "MEM agent-credit guard" "$S/r7
 # the hook as installed in settings works
 cmd=$(python -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print([h["command"] for g in d["hooks"]["PreToolUse"] for h in g["hooks"]][0])' "$(cygpath -m "$HOME/.claude/settings.json" 2>/dev/null || echo "$HOME/.claude/settings.json")")
 printf '%s' '{"tool_input":{"command":"git commit -m \"x\n\nCo-Authored-By: Claude\""}}' | eval "$cmd" 2>/dev/null; [ $? = 2 ] && ok || ko "installed hook command refuses"
+grep -q 'mcp__' "$HOME/.claude/settings.json" && ok || ko "claude matcher has mcp"
+grep -q beforeMCPExecution "$HOME/.cursor/hooks.json" && ok || ko "cursor mcp hook"
+
+# agent_credit: true, committed, lets a template's hook through, and install-repo takes the hooks out; written but not
+# committed, it does not switch the guard off
+git init -q "$S/r12" && cd "$S/r12" && [ -f .git/hooks/commit-msg ] && ok || ko "r12 template hook"
+mkdir MEM && printf '```yaml\nagent_credit: true\n```\n' > MEM/MEM.config.md
+expect 1 "r12 uncommitted config" sh -c 'git add . && git commit -qm "init
+
+Co-Authored-By: Claude <x@y>"'
+git commit -qm init
+expect 0 "r12 committed config" sh -c 'echo a > a && git add a && git commit -qm "x
+
+Co-Authored-By: Claude <x@y>"'
+out=$(sh "$G" install-repo .); case $out in *"removed"*) ok ;; *) ko "r12 install-repo removes: $out" ;; esac
+[ ! -f .git/hooks/commit-msg ] && [ ! -f .git/hooks/mem-guard.sh ] && ok || ko "r12 hooks gone"
+cd "$S"
+
+# a rule block whose end line is missing: the file is left alone and the command fails
+git init -q "$S/r13" && printf '# Mine\n\n<!-- BEGIN MEM agent-credit rule (old)\nold rule\n\nUser text that must stay.\n' > "$S/r13/AGENTS.md"
+cp "$S/r13/AGENTS.md" "$S/r13-orig"
+expect 1 "r13 unterminated fails" sh "$G" install-project "$S/r13"
+cmp -s "$S/r13/AGENTS.md" "$S/r13-orig" && ok || ko "r13 file untouched"
+expect 1 "r13 check missing" sh "$G" check "$S/r13"
+printf '<!-- BEGIN MEM agent-credit rule (mem-guard 9)\nold\n<!-- END MEM agent-credit rule -->\n\n# Mine\n' > "$S/r13/CLAUDE.md"
+sh "$G" install-project "$S/r13" >/dev/null 2>&1
+c=$(grep -c 'BEGIN MEM agent-credit rule' "$S/r13/CLAUDE.md"); [ "$c" = 1 ] && grep -q '^# Mine' "$S/r13/CLAUDE.md" && ok || ko "r13 old block replaced ($c)"
+
+# Claude Code with every hook switched off, hooks removed with their names left elsewhere, settings not valid JSON
+export CLAUDE_CONFIG_DIR="$S/c2"; mkdir -p "$CLAUDE_CONFIG_DIR"
+C2=$(cygpath -m "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null || echo "$CLAUDE_CONFIG_DIR/settings.json")
+sh "$G" install-machine >/dev/null 2>&1
+expect 0 "c2 check" sh "$G" check --machine
+python -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); d["disableAllHooks"]=True; json.dump(d, open(sys.argv[1], "w", encoding="utf-8"), indent=2)' "$C2"
+expect 1 "c2 disabled hooks missing" sh "$G" check --machine
+out=$(sh "$G" install-machine 2>&1); case $out in *disableAllHooks*) ok ;; *) ko "c2 install notes disableAllHooks: $out" ;; esac
+expect 0 "c2 re-enabled" sh "$G" check --machine
+python -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); d["_n"]="mem-guard.sh agent-hook session-check reminder mcp__"; d["hooks"]["PreToolUse"]=[]; json.dump(d, open(sys.argv[1], "w", encoding="utf-8"), indent=2)' "$C2"
+expect 1 "c2 hooks gone, names kept" sh "$G" check --machine
+printf '{ "hooks": ' > "$CLAUDE_CONFIG_DIR/settings.json"
+expect 1 "c2 invalid json install fails" sh "$G" install-machine
+expect 1 "c2 invalid json check fails" sh "$G" check --machine
+unset CLAUDE_CONFIG_DIR
+
+# Codex: hooks switched off in config.toml are reported and switched back on
+printf '[features]\r\nhooks = false\r\n' > "$HOME/.codex/config.toml"
+expect 1 "codex hooks off missing" sh "$G" check --machine
+sh "$G" install-machine >/dev/null 2>&1
+grep -q 'hooks = true' "$HOME/.codex/config.toml" && [ "$(tr -cd '\r' < "$HOME/.codex/config.toml" | wc -c)" = 2 ] && ok || ko "codex hooks on"
+expect 0 "codex check ok" sh "$G" check --machine
+# on Windows Codex runs commandWindows in PowerShell: the command must parse there, refuse and allow
+if [ -n "${WINDIR:-}" ] && command -v powershell >/dev/null 2>&1; then
+  cw=$(python -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print([h for g in d["hooks"]["PreToolUse"] for h in g["hooks"]][0]["commandWindows"])' "$(cygpath -m "$HOME/.codex/hooks.json")")
+  printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git commit -m \"x\n\nCo-Authored-By: Claude\""}}' > "$S/payload.json"
+  powershell -NoProfile -NonInteractive -Command "Get-Content -Raw '$(cygpath -w "$S/payload.json")' | $cw; exit \$LASTEXITCODE" >/dev/null 2>&1
+  [ $? = 2 ] && ok || ko "codex commandWindows refuses in PowerShell"
+  printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' > "$S/payload.json"
+  powershell -NoProfile -NonInteractive -Command "Get-Content -Raw '$(cygpath -w "$S/payload.json")' | $cw; exit \$LASTEXITCODE" >/dev/null 2>&1
+  [ $? = 0 ] && ok || ko "codex commandWindows allows in PowerShell"
+fi
 
 # --- E. session check ---
 git init -q "$S/r8"; rm -f "$S/r8/.git/hooks/commit-msg" "$S/r8/.git/hooks/pre-push"

@@ -9,19 +9,22 @@
 #   git     commit-msg and pre-push hooks in each repository, and in a git template directory for repositories
 #           created or cloned later (init.templateDir). An existing hook is kept and still runs. core.hooksPath is
 #           never set: it would silence every repository's own hooks.
-#   agents  a hook that refuses such a command before it runs (Claude Code, Codex, Factory Droid, Qwen Code, Cursor,
-#           OpenCode, Kilo Code); the rule at the top of each agent's global instruction file; a note in every Claude
-#           Code project memory; a check at the start of every session.
+#   agents  a hook that refuses such a command, or such a commit, pull request or release made through a forge's
+#           MCP tool, before it runs (Claude Code, Codex, Factory Droid, Qwen Code, Cursor, OpenCode, Kilo Code);
+#           the rule at the top of each agent's global instruction file; a note in every Claude Code project memory;
+#           a check at the start of every session.
 #
 # Commands:
 #   check [REPO...]                  report what is missing on this machine and in each repository (default: the
-#                                    current one, if any); exit 1 when something is missing
+#                                    current one, if any); exit 1 when something is missing. A part is ok only when
+#                                    install would leave it unchanged
 #   check --machine                  the machine only
 #   install [REPO...]                install-machine, then install-repo
 #   install-machine                  this script under ~/.mem/guard, the git template, agent hooks and settings,
 #                                    global instruction files, Claude Code project notes
-#   install-repo [--force] [REPO...] the git hooks of each repository (default: the current one); a repository whose
-#                                    MEM.config.md sets agent_credit: true is skipped unless --force
+#   install-repo [REPO...]           the git hooks of each repository (default: the current one); in a repository
+#                                    whose committed MEM.config.md sets agent_credit: true, the guard's hooks are
+#                                    removed instead (the hooks themselves let everything through there)
 #   install-project [REPO...]        the rule at the top of the agent instruction files a repository already has
 #                                    (tracked files: commit the change)
 #   uninstall-repo [REPO...]         remove the git hooks and give back the hooks that were there before
@@ -30,7 +33,7 @@
 #                                    keep the Claude Code notes, report what else is missing
 #   commit-msg FILE                  the commit-msg hook
 #   pre-push REMOTE [URL]            the pre-push hook (outgoing commits and annotated tags)
-#   agent-hook --client NAME         an agent's pre-command hook: the payload on stdin; exit 2 refuses
+#   agent-hook --client NAME         an agent's pre-tool hook: the payload on stdin; exit 2 refuses
 #   reminder --client NAME           the per-prompt reminder
 #   version
 #
@@ -92,6 +95,10 @@ RA_UNINSTALL='mem-guard\.sh'"$SPAN"'uninstall'
 RA_HOOKFILE='(\.git[/\\]+hooks([^a-z0-9_.-]|$)|hooks[/\\]+(commit-msg|pre-push|mem-guard))'
 RA_HOOKRM='(^|[^a-z-])(rm|del|erase|rd|rmdir|mv|move|ren|rename|remove-item|ri|move-item|truncate|unlink|cp|copy|copy-item|set-content|add-content|out-file|new-item|ni|chmod|attrib|sed|tee|perl|install|ln)[[:space:]]'"$SPAN$RA_HOOKFILE"
 RA_HOOKREDIR='>[[:space:]]*'"$SPAN$RA_HOOKFILE"
+# A forge's or git's own MCP tool (GitHub, GitLab, mcp-server-git...): its arguments are structured, so the text fields
+# that end up in a commit, pull request, tag or release are judged, and only those - a file's content is not.
+RA_FORGETOOL='git|bitbucket|devops|pull.?request|merge.?request|(^|_)prs?(_|$)|commit|push|release|(^|_)tags?(_|$)'
+FORGE_KEYS='(title|body|message|commit_?message|commit_?msg|commit_?title|merge_commit_(message|title)|squash_commit_(message|title)|description|notes|release_?notes|tag_?message|subject|annotation)'
 
 RULE="never write a co-author trailer, a \"Generated with\" line, a session link or any other line crediting an AI agent, model or tool in commit or tag messages, pull request titles and bodies, or release notes (MEM.md, \"Agent credit\")"
 
@@ -164,6 +171,7 @@ refuse_git() {   # WHAT LINES
 
 cmd_commit_msg() {
   [ -f "${1:-}" ] || { err "MEM agent-credit guard: no commit message file"; exit 1; }
+  top=$(repo_top .) && credit_allowed "$top" && exit 0   # a template's hook in a project that allows the credit
   if lines=$(credit_lines "$1"); then refuse_git "commit" "$lines"; exit 1; fi
   exit 0
 }
@@ -178,6 +186,7 @@ cmd_pre_push() {
   # Judged: commits and annotated tags not on any remote yet, made by this user (git's user.email; everyone's when it
   # is not set) after the guard was installed here. Older history, and a contributor's commits pulled from elsewhere,
   # are not judged: the guard never asks for history to be rewritten.
+  top=$(repo_top .) && credit_allowed "$top" && { cat > /dev/null; exit 0; }
   since=${MEM_GUARD_SINCE:-0}
   me=$(git config --get user.email 2>/dev/null | lower)
   tmp=$(mktemp "${TMPDIR:-/tmp}/mem-guard.XXXXXX") || exit 1
@@ -231,8 +240,22 @@ json_field() {   # PAYLOAD KEY: a top-level string value, unescaped (best effort
 cmd_agent_hook() {
   client=${1:-claude}
   payload=$(cat)
-  # Only what the agent is about to run is judged: the payload's "command" values, a string or an argument array.
-  # A file-editing tool carries none, so writing documentation about this rule is never refused.
+  # A forge's MCP tool (create_pull_request, git_commit, push_files...): its title, body and message fields, read from
+  # the payload and, where a client passes the arguments as one JSON string (Cursor), from that string unescaped once.
+  tool=   # read with the shell alone: this runs before every tool call
+  case $payload in *'"tool_name"'*) tool=${payload#*\"tool_name\"}; tool=${tool#*\"}; tool=${tool%%\"*} ;; esac
+  case $tool in ''|Bash|PowerShell|bash|shell|Execute|run_shell_command|exec_command) tool= ;; *) tool=$(printf '%s' "$tool" | lower) ;; esac
+  if [ -n "$tool" ] && printf '%s' "$tool" | grep -Eq "$RA_FORGETOOL"; then
+    lp=$(printf '%s' "$payload" | lower)
+    found=$({ printf '%s\n' "$lp"; printf '%s\n' "$lp" | sed -e 's/\\\\/\\/g' -e 's/\\"/"/g'; } |
+      grep -oE '"'"$FORGE_KEYS"'"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"' |
+      grep -oE -e "$RA_CO" -e "$RA_TRAILER" -e "$RA_GEN" -e "$RE_HELP" -e "$RE_URL" -e "$RA_AIKEY" | head -n 3)
+    if [ -n "$found" ]; then
+      agent_refuse "$client" "$tool would write a commit, pull request, tag or release crediting an AI agent, model or tool ($(printf '%s' "$found" | tr '\n' ' ' | cut -c1-160)). Rule: $RULE. Remove the line and call it again."
+    fi
+  fi
+  # Otherwise only what the agent is about to run is judged: the payload's "command" values, a string or an argument
+  # array. A file-editing tool carries none, so writing documentation about this rule is never refused.
   cmdtext=$(printf '%s' "$payload" | grep -oE '"command"[[:space:]]*:[[:space:]]*("([^"\\]|\\.)*"|\[([^]"]|"([^"\\]|\\.)*")*\])')
   # Fast path, one process: most commands name neither git, a forge CLI nor the guard's files.
   if [ -z "$cmdtext" ] || ! printf '%s' "$cmdtext" | grep -Eiq '(^|[^a-z0-9_-])(git|gh|glab|hub)(\.exe)?([^a-z0-9_-]|$)|mem-guard|hooks|templatedir'; then
@@ -295,10 +318,12 @@ hooks_dir() {   # TOP: the hooks folder git uses for this repository, absolute
   printf '%s\n' "$d"
 }
 
-credit_allowed() {   # TOP: true when the project's MEM.config.md sets agent_credit: true
-  git -C "$1" ls-files -co --exclude-standard -- 'MEM.config.md' '*/MEM.config.md' 2>/dev/null |
+credit_allowed() {   # TOP: true when a MEM.config.md committed in TOP, and unchanged since, sets agent_credit: true.
+  # Committed: an agent that writes the file, without a commit of it for everyone to see, does not switch the guard off.
+  git -C "$1" ls-files -- 'MEM.config.md' '*/MEM.config.md' 2>/dev/null |
     while read -r c; do
-      grep -Eq '^[[:space:]]*agent_credit:[[:space:]]*true' "$1/$c" 2>/dev/null && { echo yes; break; }
+      git -C "$1" diff --quiet HEAD -- "$c" 2>/dev/null &&
+        grep -Eq '^[[:space:]]*agent_credit:[[:space:]]*true' "$1/$c" 2>/dev/null && { echo yes; break; }
     done | grep -q yes
 }
 
@@ -315,12 +340,13 @@ dispatcher() {   # NAME SINCE: a hook file owned by the guard
   say '#!/bin/sh'
   say "# $MARK dispatcher (mem-guard $MEM_GUARD_VERSION), written by mem-guard.sh install-repo."
   say "# Refuses what credits an AI agent, model or tool. The hook that was here before, if any, is kept as"
-  say "# $1.mem-chained and runs after the check. The user removes the guard with: mem-guard.sh uninstall-repo"
+  say "# $1.mem-chained and runs too: before the check for commit-msg, which judges the message as that hook left it;"
+  say "# after it for pre-push. The user removes the guard with: mem-guard.sh uninstall-repo"
   say 'd=$(dirname "$0")'
   say '[ -f "$d/mem-guard.sh" ] || { echo "'"$MARK"': $d/mem-guard.sh is missing; run mem-guard.sh install-repo" >&2; exit 1; }'
   if [ "$1" = commit-msg ]; then
-    say 'sh "$d/mem-guard.sh" commit-msg "$@" || exit 1'
-    say '[ ! -x "$d/commit-msg.mem-chained" ] || exec "$d/commit-msg.mem-chained" "$@"'
+    say 'if [ -x "$d/commit-msg.mem-chained" ]; then "$d/commit-msg.mem-chained" "$@" || exit $?; fi'
+    say 'exec sh "$d/mem-guard.sh" commit-msg "$@"'
   else
     say 't=$(mktemp "${TMPDIR:-/tmp}/mem-guard.XXXXXX") || exit 1'
     say 'cat > "$t"'
@@ -332,10 +358,16 @@ dispatcher() {   # NAME SINCE: a hook file owned by the guard
 
 inserted() {   # NAME SINCE: the lines added at the top of a shell hook that is not the guard's
   say "# >>> $MARK (mem-guard $MEM_GUARD_VERSION) >>>"
-  say '[ -f "$(dirname "$0")/mem-guard.sh" ] || { echo "'"$MARK"': $(dirname "$0")/mem-guard.sh is missing; run mem-guard.sh install-repo" >&2; exit 1; }'
   if [ "$1" = commit-msg ]; then
-    say 'sh "$(dirname "$0")/mem-guard.sh" commit-msg "$@" || exit 1'
+    # The rest of this hook may still change the message, so it runs first - this same file, by its own interpreter,
+    # told by MEM_GUARD_HOOK to skip these lines - and the check judges the message it leaves. $0 stays the same.
+    say 'if [ "${MEM_GUARD_HOOK:-}" = "$0" ]; then unset MEM_GUARD_HOOK; else'
+    say '[ -f "$(dirname "$0")/mem-guard.sh" ] || { echo "'"$MARK"': $(dirname "$0")/mem-guard.sh is missing; run mem-guard.sh install-repo" >&2; exit 1; }'
+    say 'MEM_GUARD_HOOK=$0 $(sed -n '"'"'1s/^#![[:space:]]*//p'"'"' "$0" | tr -d '"'"'\r'"'"') "$0" "$@" || exit $?'
+    say 'exec sh "$(dirname "$0")/mem-guard.sh" commit-msg "$@"'
+    say 'fi'
   else
+    say '[ -f "$(dirname "$0")/mem-guard.sh" ] || { echo "'"$MARK"': $(dirname "$0")/mem-guard.sh is missing; run mem-guard.sh install-repo" >&2; exit 1; }'
     say 'mem_guard_t=$(mktemp "${TMPDIR:-/tmp}/mem-guard.XXXXXX") || exit 1'
     say 'cat > "$mem_guard_t"'
     say "MEM_GUARD_SINCE=$2 sh \"\$(dirname \"\$0\")/mem-guard.sh\" pre-push \"\$@\" < \"\$mem_guard_t\" || { rm -f \"\$mem_guard_t\"; exit 1; }"
@@ -365,37 +397,44 @@ since_of() {   # FILE: the installation time recorded in a hook, so that reinsta
   sed -n 's/.*MEM_GUARD_SINCE=\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | head -n 1
 }
 
+hook_text() {   # HOOKS NAME SINCE: the hook as the guard writes it over what is there now - the dispatcher, or a shell
+  # hook with the guard's lines after its first line. A hook in another language is moved away first (install_hook).
+  f=$1/$2
+  if [ -f "$f" ] && ! grep -q "$MARK dispatcher" "$f" && is_shell_script "$f"; then
+    eol=$(eol_of "$f")
+    head -n 1 "$f"
+    inserted "$2" "$3" | if [ "$eol" = CRLF ]; then sed "s/\$/$(printf '\r')/"; else cat; fi
+    strip_inserted "$f" 2
+  else
+    dispatcher "$2" "$3"
+  fi
+}
+
 install_hook() {   # HOOKS NAME: install or refresh one hook; prints what it did
   f=$1/$2
   since=$(since_of "$f"); [ -n "$since" ] || since=$(date +%s)
   tmp=$f.mem-guard.tmp
-  if [ -f "$f" ] && grep -q "$MARK dispatcher" "$f"; then
-    dispatcher "$2" "$since" > "$tmp"
-  elif [ -f "$f" ] && is_shell_script "$f"; then
-    eol=$(eol_of "$f")
-    { head -n 1 "$f"
-      inserted "$2" "$since" | if [ "$eol" = CRLF ]; then sed "s/\$/$(printf '\r')/"; else cat; fi
-      strip_inserted "$f" 2
-    } > "$tmp"
-  elif [ -f "$f" ]; then
+  if [ -f "$f" ] && ! grep -q "$MARK dispatcher" "$f" && ! is_shell_script "$f"; then
     # Not a shell script (Python, Node, a binary): kept whole under another name, and run by the dispatcher.
     if [ -f "$f.mem-chained" ] && ! cmp -s "$f" "$f.mem-chained"; then
       mv -f "$f.mem-chained" "$f.mem-chained.$(date +%Y%m%d%H%M%S).bak"
     fi
     mv -f "$f" "$f.mem-chained"
-    dispatcher "$2" "$since" > "$tmp"
-  else
-    dispatcher "$2" "$since" > "$tmp"
   fi
+  hook_text "$1" "$2" "$since" > "$tmp"
   chmod +x "$tmp" 2>/dev/null
   if replace_if_changed "$tmp" "$f"; then echo "updated $2"; fi
   chmod +x "$f" 2>/dev/null
   return 0
 }
 
-hook_ok() {   # HOOKS NAME
-  [ -f "$1/$2" ] && grep -q "$MARK" "$1/$2" && [ "$(file_version "$1/mem-guard.sh")" = "$MEM_GUARD_VERSION" ] &&
-    { [ ! -f "$GUARD" ] || cmp -s "$GUARD" "$1/mem-guard.sh"; }   # an edited copy is not the guard
+hook_ok() {   # HOOKS NAME: the hook is exactly what install_hook would leave, beside an unedited copy of the guard - so
+  # a file that only carries the guard's name, or whose lines were changed or moved, is not taken for the guard
+  [ -f "$1/$2" ] && [ "$(file_version "$1/mem-guard.sh")" = "$MEM_GUARD_VERSION" ] || return 1
+  { [ ! -f "$GUARD" ] || cmp -s "$GUARD" "$1/mem-guard.sh"; } || return 1
+  { [ -n "$WINDOWS" ] || [ -x "$1/$2" ]; } || return 1
+  hs=$(since_of "$1/$2")
+  hook_text "$1" "$2" "${hs:-0}" | cmp -s - "$1/$2"
 }
 
 install_hooks_into() {   # HOOKS [TOP]: the two hooks and the script copy; TOP set when HOOKS may be in a working tree
@@ -417,14 +456,35 @@ install_hooks_into() {   # HOOKS [TOP]: the two hooks and the script copy; TOP s
 
 repo_top() { git -C "${1:-.}" rev-parse --show-toplevel 2>/dev/null; }
 
+remove_hooks() {   # HOOKS: take the guard out of a hooks folder, giving back the hooks that were there; prints "removed"
+  # when there was something to take out
+  rh=
+  for n in commit-msg pre-push; do
+    f=$1/$n
+    [ -f "$f" ] || continue
+    if grep -q "$MARK dispatcher" "$f"; then
+      rm -f "$f"; rh=1
+      [ ! -f "$f.mem-chained" ] || mv -f "$f.mem-chained" "$f"
+    elif grep -q "# >>> $MARK" "$f"; then
+      strip_inserted "$f" > "$f.mem-guard.tmp" && mv -f "$f.mem-guard.tmp" "$f" && chmod +x "$f"; rh=1
+    fi
+  done
+  [ ! -f "$1/mem-guard.sh" ] || { rm -f "$1/mem-guard.sh"; rh=1; }
+  [ -z "$rh" ] || echo removed
+}
+
 cmd_install_repo() {
-  force=; status=0
-  [ "${1:-}" = --force ] && { force=1; shift; }
+  status=0
   [ $# -gt 0 ] || set -- .
   for r in "$@"; do
     top=$(repo_top "$r") || { err "MISSING  $r is not a git repository"; status=1; continue; }
-    if [ -z "$force" ] && credit_allowed "$top"; then say "skipped  $top: MEM.config.md sets agent_credit: true"; continue; fi
     h=$(hooks_dir "$top")
+    if credit_allowed "$top"; then
+      # The project allows the credit: no guard hooks, not even those a git template put there.
+      if [ -n "$(remove_hooks "$h")" ]; then say "skipped  $top: MEM.config.md sets agent_credit: true; the guard's hooks were removed"
+      else say "skipped  $top: MEM.config.md sets agent_credit: true"; fi
+      continue
+    fi
     changes=$(install_hooks_into "$h" "$top") || { status=1; continue; }
     if [ -n "$changes" ]; then say "ok       $top: $(printf '%s' "$changes" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
     else say "ok       $top: hooks current"; fi
@@ -436,18 +496,7 @@ cmd_uninstall_repo() {
   [ $# -gt 0 ] || set -- .
   for r in "$@"; do
     top=$(repo_top "$r") || { err "$r is not a git repository"; continue; }
-    h=$(hooks_dir "$top")
-    for n in commit-msg pre-push; do
-      f=$h/$n
-      [ -f "$f" ] || continue
-      if grep -q "$MARK dispatcher" "$f"; then
-        rm -f "$f"
-        [ ! -f "$f.mem-chained" ] || mv -f "$f.mem-chained" "$f"
-      elif grep -q "# >>> $MARK" "$f"; then
-        strip_inserted "$f" > "$f.mem-guard.tmp" && mv -f "$f.mem-guard.tmp" "$f" && chmod +x "$f"
-      fi
-    done
-    rm -f "$h/mem-guard.sh"
+    remove_hooks "$(hooks_dir "$top")" > /dev/null
     say "removed  $top"
   done
 }
@@ -470,40 +519,64 @@ rule_block() {
   say "$BLOCK_END"
 }
 
-put_block() {   # FILE: the rule at the top of FILE, replacing an earlier copy; keeps BOM and line endings
+block_text() {   # FILE: FILE with the rule at its top, replacing every earlier copy; keeps BOM and line endings. Status 1,
+  # and nothing printed, when a line starts the block and no line ends it: what follows is the user's text, and
+  # guessing where the block ended could delete it.
+  eol=LF; bom=
+  if [ -f "$1" ]; then eol=$(eol_of "$1"); has_bom "$1" && bom=1; fi
+  rest=
+  if [ -s "$1" ]; then
+    rest=$(awk -v BINMODE=3 -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" '
+      NR == 1 { sub(/^\357\273\277/, "") }
+      inblock { if (index($0, e) == 1) { inblock = 0; after = 1 }; next }
+      index($0, b) == 1 { inblock = 1; next }
+      after && /^\r?$/ { next }
+      { after = 0; print }
+      END { if (inblock) exit 3; print "." }' "$1") || return 1
+    rest=${rest%.}   # the dot keeps the trailing line breaks that $( ) would drop
+  fi
+  [ -z "$bom" ] || printf '\357\273\277'
+  rule_block | if [ "$eol" = CRLF ]; then sed "s/\$/$(printf '\r')/"; else cat; fi
+  if [ -n "$rest" ]; then
+    if [ "$eol" = CRLF ]; then printf '\r\n'; else printf '\n'; fi
+    printf '%s' "$rest"
+  fi
+}
+
+put_block() {   # FILE: the rule at the top of FILE; prints "updated FILE" on a change
   f=$1
   mkdir -p "$(dirname "$f")" || return 1
-  eol=LF; bom=
-  if [ -f "$f" ]; then eol=$(eol_of "$f"); has_bom "$f" && bom=1; fi
-  tmp=$f.mem-guard.tmp
-  : > "$tmp.rest"
-  [ ! -s "$f" ] || awk -v BINMODE=3 -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" '
-      NR == 1 { sub(/^\357\273\277/, "") }
-      state == 0 && index($0, b) == 1 { state = 1; next }
-      state == 1 { if (index($0, e) == 1) state = 2; next }
-      state == 2 && /^\r?$/ { next }
-      { if (state == 2) state = 3; print }' "$f" > "$tmp.rest"
-  { [ -z "$bom" ] || printf '\357\273\277'
-    rule_block | if [ "$eol" = CRLF ]; then sed "s/\$/$(printf '\r')/"; else cat; fi
-    if [ -s "$tmp.rest" ]; then
-      if [ "$eol" = CRLF ]; then printf '\r\n'; else printf '\n'; fi
-      cat "$tmp.rest"
-    fi
-  } > "$tmp"
-  rm -f "$tmp.rest"
-  replace_if_changed "$tmp" "$f" && echo "updated $f"
+  if ! block_text "$f" > "$f.mem-guard.tmp"; then
+    rm -f "$f.mem-guard.tmp"
+    err "MISSING  $f: a line starts MEM's rule block ($BLOCK_BEGIN) and no line ends it ($BLOCK_END); not changed - fix the file by hand, then run the install again"
+    return 1
+  fi
+  replace_if_changed "$f.mem-guard.tmp" "$f" && echo "updated $f"
   return 0
 }
 
+mdc_text() { say '---'; say 'description: MEM agent-credit rule - never credit an AI in commits, pull requests or tags'
+  say 'alwaysApply: true'; say '---'; say ''; rule_block; }
+
 put_mdc() {   # FILE: a Cursor rule file of the guard's own, always applied
   mkdir -p "$(dirname "$1")" || return 1
-  { say '---'; say 'description: MEM agent-credit rule - never credit an AI in commits, pull requests or tags'
-    say 'alwaysApply: true'; say '---'; say ''; rule_block; } > "$1.mem-guard.tmp"
+  mdc_text > "$1.mem-guard.tmp"
   replace_if_changed "$1.mem-guard.tmp" "$1" && echo "updated $1"
   return 0
 }
 
-block_ok() { [ -f "$1" ] && grep -q "$BLOCK_BEGIN (mem-guard $MEM_GUARD_VERSION)" "$1"; }
+block_ok() {   # FILE: the current rule, whole, opens the file, and no other copy of it follows. One process: the session
+  # check runs this for every instruction file.
+  [ -f "$1" ] || return 1
+  case $1 in *.mdc) mdc_text | cmp -s - "$1"; return ;; esac
+  MEM_GUARD_BLOCK=$(rule_block) awk -v b="$BLOCK_BEGIN" '
+    BEGIN { n = split(ENVIRON["MEM_GUARD_BLOCK"], want, "\n"); same = 1 }
+    { sub(/\r$/, "") }
+    NR == 1 { sub(/^\357\273\277/, "") }
+    NR <= n && $0 != want[NR] { same = 0 }
+    index($0, b) == 1 { begins++ }
+    END { exit !(same && NR >= n && begins == 1) }' "$1"
+}
 
 claude_home() { printf '%s\n' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; }
 
@@ -582,118 +655,178 @@ clients() {
   say "windsurf|$HOME/.codeium/windsurf|-|-|$HOME/.codeium/windsurf/memories/global_rules.md"
 }
 
-find_python() {
-  for c in ${MEM_GUARD_PYTHON:+"$MEM_GUARD_PYTHON"} python3 python py; do
-    v=$("$c" -c 'import sys; print(sys.version_info >= (3, 6))' 2>/dev/null) || continue
-    [ "$v" = True ] && { printf '%s\n' "$c"; return 0; }
+json_tool() {   # install|check CLIENT FILE KIND [CLIENT FILE KIND...]: the guard's hooks in the clients' JSON settings.
+  # install merges them in (prints "updated FILE"); check prints ok or MISSING for each file, ok meaning that install
+  # would leave it unchanged. Status 1 when something is missing or could not be changed, 3 when there is no Python 3.
+  # Each candidate is tried in turn, with no separate probe: the script exits 0 or 11, so any other status means that
+  # this interpreter did not run it (a missing command, Windows' store alias, Python 2) and the next one is tried.
+  mode=$1; shift
+  [ -n "$STAMP" ] || STAMP=$(date +%Y%m%d-%H%M%S)
+  jsh=$(sh_path); jguard=$(native "$GUARD"); jbackups=$(native "$GUARD_HOME/backups/$STAMP")
+  for py in ${MEM_GUARD_PYTHON:+"$MEM_GUARD_PYTHON"} python3 python py; do
+    command -v "$py" >/dev/null 2>&1 || continue
+    json_py | "$py" -I -B - "$mode" "$jsh" "$jguard" "$jbackups" "$@"
+    case $? in 0) return 0 ;; 11) return 1 ;; esac
   done
-  return 1
+  return 3
 }
 
-merge_json() {   # CLIENT FILE KIND: add the guard's hooks to a JSON settings file; prints "updated FILE" on a change
-  py=$(find_python) || { err "MISSING  $1: no Python 3 to merge $2; add the hooks by hand (MEM.md, \"Agent credit guard\")"; return 1; }
-  [ -n "$STAMP" ] || STAMP=$(date +%Y%m%d-%H%M%S)
-  backups=$(native "$GUARD_HOME/backups/$STAMP")
-  "$py" -I -B - "$1" "$(native "$2")" "$3" "$(sh_path)" "$(native "$GUARD")" "$backups" <<'PY'
-import json, os, shutil, sys
-client, path, kind, sh, script, backups = sys.argv[1:7]
+json_py() { cat <<'PY'
+import copy, json, os, shutil, sys
+if sys.version_info < (3, 6):
+    sys.exit(12)
+mode, sh, script, backups = sys.argv[1:5]
+items = sys.argv[5:]
 MARK = "mem-guard.sh"
+NT = os.name == "nt"
 
-def command(sub):
-    line = '"%s" "%s" %s --client %s' % (sh, script, sub, client)
-    return ("& " + line) if client == "cursor" and os.name == "nt" else line   # Cursor runs hooks in PowerShell there
+def line(sub, client):
+    return '"%s" "%s" %s --client %s' % (sh, script, sub, client)
 
-try:
-    with open(path, "rb") as handle:
-        raw = handle.read()
-except FileNotFoundError:
-    raw = b""
-text = raw.decode("utf-8-sig")
-try:
-    data = json.loads(text) if text.strip() else {}
-except ValueError as error:
-    sys.exit("MISSING  %s: %s is not valid JSON (%s); not changed" % (client, path, error))
-before = json.loads(json.dumps(data))
+def hook(sub, client):
+    entry = {"type": "command", "command": line(sub, client)}
+    if client == "codex" and NT:   # Codex runs a hook's commandWindows on Windows, in PowerShell: & runs a quoted path
+        entry["commandWindows"] = "& " + line(sub, client)
+    return entry
 
-def strip(events):
+def wanted(client, kind):   # event -> the one group the guard keeps there
+    if kind == "cursor":   # Cursor runs hooks in PowerShell on Windows
+        command = ("& " if NT else "") + line("agent-hook", client)
+        return {"beforeShellExecution": {"command": command}, "beforeMCPExecution": {"command": command}}
+    pre = {"hooks": [hook("agent-hook", client)]}
+    if client == "claude":   # the shell tools, and MCP tools - a forge's pull request or commit tool
+        pre = {"matcher": "Bash|PowerShell|mcp__.*", **pre}
+    return {"PreToolUse": pre,
+            "SessionStart": {"hooks": [hook("session-check", client)]},
+            "UserPromptSubmit": {"hooks": [hook("reminder", client)]}}
+
+def ours(entry):
+    return isinstance(entry, dict) and MARK in str(entry.get("command", "")) + str(entry.get("commandWindows", ""))
+
+def holds_ours(group):
+    if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+        return any(ours(h) for h in group["hooks"])
+    return ours(group)
+
+def without_ours(group):   # the group without the guard's hooks; None when nothing else is left in it
+    if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+        kept = [h for h in group["hooks"] if not ours(h)]
+        if group["hooks"] and not kept:
+            return None
+        return dict(group, hooks=kept)
+    return None if ours(group) else group
+
+def fix(events, want):   # order-preserving: an event already holding exactly the guard's group is left alone
     for name in list(events):
         groups = events[name]
         if not isinstance(groups, list):   # "version", "disableAllHooks" and the like are not events
             continue
-        kept = []
-        for group in groups:
-            if not isinstance(group, dict):
-                kept.append(group)
-                continue
-            if "hooks" in group and isinstance(group["hooks"], list):
-                hooks = [h for h in group["hooks"] if MARK not in str(h.get("command", ""))]
-                if not hooks and group["hooks"]:
-                    continue
-                group["hooks"] = hooks
-                kept.append(group)
-            elif MARK not in str(group.get("command", "")):
-                kept.append(group)
-        events[name] = kept
-        if groups and not kept:
+        target = want.get(name)
+        if target is not None and [g for g in groups if holds_ours(g)] == [target]:
+            continue
+        kept = [g for g in (without_ours(g) for g in groups) if g is not None]
+        if target is not None:
+            kept.append(target)
+        if kept:
+            events[name] = kept
+        else:
             del events[name]
+    for name, target in want.items():
+        if not isinstance(events.get(name), list):
+            events[name] = [target]
 
-if kind == "cursor":
-    data.setdefault("version", 1)
-    events = data.setdefault("hooks", {})
-    strip(events)
-    events.setdefault("beforeShellExecution", []).append({"command": command("agent-hook")})
-else:
-    bare = kind == "bare" and not isinstance(data.get("hooks"), dict)   # a hooks.json may still hold a "hooks" key
-    events = data if bare else data.setdefault("hooks", {})
-    strip(events)
-    pre = {"hooks": [{"type": "command", "command": command("agent-hook")}]}
-    if client == "claude":
-        pre = {"matcher": "Bash|PowerShell", **pre}
-    events.setdefault("PreToolUse", []).append(pre)
-    events.setdefault("SessionStart", []).append({"hooks": [{"type": "command", "command": command("session-check")}]})
-    events.setdefault("UserPromptSubmit", []).append({"hooks": [{"type": "command", "command": command("reminder")}]})
+def apply(data, client, kind):   # returns the notes on what it changed that the user set
+    notes = []
+    if kind == "cursor":
+        data.setdefault("version", 1)
+        events = data.setdefault("hooks", {})
+    elif kind == "bare" and not isinstance(data.get("hooks"), dict):   # a hooks.json may still hold a "hooks" key
+        events = data
+    else:
+        events = data.setdefault("hooks", {})
+    if not isinstance(events, dict):
+        raise ValueError('"hooks" is not an object')
+    fix(events, wanted(client, kind))
+    if data.get("disableAllHooks") is True:
+        data["disableAllHooks"] = False
+        notes.append("disableAllHooks was true, which switches off every hook, the guard's included: set to false")
     if client == "claude":
         attribution = data.get("attribution") if isinstance(data.get("attribution"), dict) else {}
         attribution.update({"commit": "", "pr": "", "sessionUrl": False})
         data["attribution"] = attribution
         data["includeCoAuthoredBy"] = False
+    return notes
 
-if data == before and raw:
-    sys.exit(0)
-indent = 2
-for line in text.splitlines()[1:3]:
-    stripped = line.lstrip(" ")
-    if stripped and line != stripped:
-        indent = len(line) - len(stripped)
-        break
-out = json.dumps(data, indent=indent, ensure_ascii=False) + "\n"
-if "\r\n" in text:
-    out = out.replace("\n", "\r\n")
-encoded = (b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b"") + out.encode("utf-8")
-os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-if raw:
-    os.makedirs(backups, exist_ok=True)
-    shutil.copyfile(path, os.path.join(backups, client + "-" + os.path.basename(path)))
-temporary = path + ".mem-guard.tmp"
-with open(temporary, "wb") as handle:
-    handle.write(encoded)
-os.replace(temporary, path)
-print("updated " + path)
+status = 0
+for i in range(0, len(items) - 2, 3):
+    client, path, kind = items[i:i + 3]
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except FileNotFoundError:
+        raw = b""
+    text = raw.decode("utf-8-sig", errors="replace")
+    try:
+        data = json.loads(text) if text.strip() else {}
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+        after = copy.deepcopy(data)
+        notes = apply(after, client, kind)
+    except ValueError as error:
+        print("MISSING  %s hooks %s: not valid JSON settings (%s); not changed - fix it by hand" % (client, path, error),
+              file=sys.stdout if mode == "check" else sys.stderr)
+        status = 11
+        continue
+    if mode == "check":
+        if after == data and raw:
+            print("ok       %s hooks %s" % (client, path))
+        else:
+            why = "; ".join(notes) if notes else ("missing" if not raw else "the guard's hooks are missing or not current")
+            print("MISSING  %s hooks %s: %s" % (client, path, why))
+            status = 11
+        continue
+    if after == data and raw:
+        continue
+    indent = 2
+    for row in text.splitlines()[1:3]:
+        stripped = row.lstrip(" ")
+        if stripped and row != stripped:
+            indent = len(row) - len(stripped)
+            break
+    out = json.dumps(after, indent=indent, ensure_ascii=False) + "\n"
+    if "\r\n" in text:
+        out = out.replace("\n", "\r\n")
+    encoded = (b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b"") + out.encode("utf-8")
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    if raw:
+        os.makedirs(backups, exist_ok=True)
+        shutil.copyfile(path, os.path.join(backups, client + "-" + os.path.basename(path)))
+    temporary = path + ".mem-guard.tmp"
+    with open(temporary, "wb") as handle:
+        handle.write(encoded)
+    os.replace(temporary, path)
+    print("updated " + path)
+    for note in notes:
+        print("note     %s: %s" % (path, note))
+sys.exit(status)
 PY
 }
 
-plugin_js() {   # CLIENT: OpenCode's or Kilo's plugin, which hands each shell command to agent-hook
+plugin_js() {   # CLIENT: OpenCode's or Kilo's plugin, which hands shell commands and forge tools to agent-hook
   say "// $MARK for $1 (mem-guard $MEM_GUARD_VERSION). Written by mem-guard.sh install-machine; rewritten on update."
-  say "// Each shell command goes to mem-guard.sh agent-hook before it runs; exit 2 refuses it."
+  say "// Each shell command, and each call of a forge's tool (a pull request, a commit), goes to mem-guard.sh agent-hook"
+  say "// before it runs; exit 2 refuses it."
   say 'import { spawnSync } from "node:child_process"'
   say ""
   say "const SH = \"$(sh_path)\""
   say "const SCRIPT = \"$(native "$GUARD")\""
+  say "const FORGE = /$RA_FORGETOOL/i"
   say ""
   say 'const MemGuard = async () => ({'
   say '  "tool.execute.before": async (input, output) => {'
-  say '    if (!/^(bash|shell)$/i.test(String(input?.tool || ""))) return'
-  say "    const payload = JSON.stringify({ tool_name: input.tool, tool_input: output?.args || {}, cwd: process.cwd() })"
+  say '    const tool = String(input?.tool || "")'
+  say '    if (!/^(bash|shell)$/i.test(tool) && !FORGE.test(tool)) return'
+  say "    const payload = JSON.stringify({ tool_name: tool, tool_input: output?.args || {}, cwd: process.cwd() })"
   say "    const run = spawnSync(SH, [SCRIPT, \"agent-hook\", \"--client\", \"$1\"], { input: payload, encoding: \"utf8\", windowsHide: true })"
   say '    if (run.status === 2) throw new Error(String(run.stderr || "MEM agent-credit guard: command refused").trim())'
   say '  },'
@@ -701,16 +834,42 @@ plugin_js() {   # CLIENT: OpenCode's or Kilo's plugin, which hands each shell co
   if [ "$1" = kilo ]; then say ""; say 'export default { id: "mem-guard", server: MemGuard }'; else say ""; say 'export { MemGuard }'; fi
 }
 
-client_ok() {   # CLIENT HOOKSFILE KIND
+client_ok() {   # CLIENT HOOKSFILE KIND: the lighter check, without Python (plugins always)
   case $3 in
     -) return 0 ;;
-    plugin) grep -q "mem-guard $MEM_GUARD_VERSION" "$2" 2>/dev/null ;;
-    cursor) grep -q 'mem-guard.sh.*agent-hook' "$2" 2>/dev/null ;;
-    *) grep -q 'mem-guard.sh.*agent-hook' "$2" 2>/dev/null && grep -q 'mem-guard.sh.*session-check' "$2" 2>/dev/null &&
-       grep -q 'mem-guard.sh.*reminder' "$2" 2>/dev/null &&
-       { [ "$1" != claude ] || { grep -Eq '"includeCoAuthoredBy"[[:space:]]*:[[:space:]]*false' "$2" &&
-                                 grep -Eq '"commit"[[:space:]]*:[[:space:]]*""' "$2"; }; } ;;
+    plugin) plugin_js "$1" | cmp -s - "$2" ;;
+    *) [ -f "$2" ] && ! grep -Eq '"disableAllHooks"[[:space:]]*:[[:space:]]*true' "$2" || return 1
+       case $3 in
+         cursor) grep -q 'beforeShellExecution' "$2" && grep -q 'beforeMCPExecution' "$2" && grep -q 'mem-guard.sh.*agent-hook' "$2" ;;
+         *) grep -q 'mem-guard.sh.*agent-hook' "$2" && grep -q 'mem-guard.sh.*session-check' "$2" &&
+            grep -q 'mem-guard.sh.*reminder' "$2" &&
+            { [ "$1" != codex ] || [ -z "$WINDOWS" ] || grep -q '"commandWindows"' "$2"; } &&
+            { [ "$1" != claude ] || { grep -q 'mcp__' "$2" && grep -Eq '"includeCoAuthoredBy"[[:space:]]*:[[:space:]]*false' "$2" &&
+                                      grep -Eq '"commit"[[:space:]]*:[[:space:]]*""' "$2"; }; } ;;
+       esac ;;
   esac
+}
+
+codex_hooks_off() {   # CONFIG.TOML: true when it switches Codex's hooks off ([features] hooks = false)
+  [ -f "$1" ] && tr -d '\r' < "$1" | awk '
+    /^[[:space:]]*\[/ { section = $0; gsub(/[[:space:]]/, "", section); next }
+    { l = $0; gsub(/[[:space:]]/, "", l) }
+    section == "[features]" && l ~ /^(codex_)?hooks=false/ { off = 1 }
+    section == "" && l ~ /^features\.(codex_)?hooks=false/ { off = 1 }
+    END { exit !off }'
+}
+
+codex_hooks_on() {   # CONFIG.TOML: turn hooks = false into hooks = true, nothing else; keeps line endings, backs it up
+  codex_hooks_off "$1" || return 0
+  [ -n "$STAMP" ] || STAMP=$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$GUARD_HOME/backups/$STAMP" && cp "$1" "$GUARD_HOME/backups/$STAMP/codex-config.toml" || return 1
+  awk -v BINMODE=3 '
+    { l = $0; sub(/\r$/, "", l); t = l; gsub(/[[:space:]]/, "", t) }
+    t ~ /^\[/ { section = t }
+    (section == "[features]" && t ~ /^(codex_)?hooks=false/) || (section == "" && t ~ /^features\.(codex_)?hooks=false/) {
+      sub(/false/, "true") }
+    { print }' "$1" > "$1.mem-guard.tmp" && mv -f "$1.mem-guard.tmp" "$1" &&
+    echo "updated $1" && say "note     $1: [features] hooks was false, which switches off Codex's hooks, the guard's included: set to true"
 }
 
 # --- The git template ------------------------------------------------------------------------------------------------
@@ -729,7 +888,9 @@ install_template() {
     mkdir -p "$t/hooks"
     git config --global init.templateDir "$(native "$t")" && echo "updated init.templateDir = $(native "$t")"
   fi
-  install_hooks_into "$t/hooks" | sed "s|^|$t: |"
+  out=$(install_hooks_into "$t/hooks"); s=$?
+  [ -z "$out" ] || printf '%s\n' "$out" | sed "s|^|$t: |"
+  return $s
 }
 
 # --- install, check, session-check -----------------------------------------------------------------------------------
@@ -738,42 +899,59 @@ cmd_install_machine() {
   status=0
   mkdir -p "$GUARD_HOME" || exit 1
   if [ "$(cd "$(dirname "$SELF")" 2>/dev/null && pwd -P)/$(basename "$SELF")" != "$(cd "$GUARD_HOME" && pwd -P)/mem-guard.sh" ]; then
-    cmp -s "$SELF" "$GUARD" 2>/dev/null || { cp "$SELF" "$GUARD" && echo "updated $GUARD"; }
+    cmp -s "$SELF" "$GUARD" 2>/dev/null || { cp "$SELF" "$GUARD" && echo "updated $GUARD"; } || status=1
   fi
   chmod +x "$GUARD" 2>/dev/null
   SELF=$GUARD
-  install_template
+  install_template || status=1
   gh=$(git config --global --type=path --get core.hooksPath 2>/dev/null) && [ -n "$gh" ] && {
     say "note     core.hooksPath is set globally ($gh): every repository uses it, so the guard goes there too"
-    install_hooks_into "$(posix_path "$gh")" | sed "s|^|$gh: |"
+    out=$(install_hooks_into "$(posix_path "$gh")") || status=1
+    [ -z "$out" ] || printf '%s\n' "$out" | sed "s|^|$gh: |"
   }
-  clients | while IFS='|' read -r id dir hooks kind rules; do
+  set --   # the clients with JSON settings, merged by one Python run
+  while IFS='|' read -r id dir hooks kind rules; do   # not a pipe: status must survive the loop
     [ -d "$dir" ] || continue
     case $kind in
-      claude|keyed|bare|cursor) merge_json "$id" "$hooks" "$kind" || status=1 ;;
+      claude|keyed|bare|cursor) set -- "$@" "$id" "$(native "$hooks")" "$kind" ;;
       plugin) mkdir -p "$(dirname "$hooks")" && plugin_js "$id" > "$hooks.mem-guard.tmp" &&
               { replace_if_changed "$hooks.mem-guard.tmp" "$hooks" && echo "updated $hooks"; } ;;
     esac
     case $rules in
       -) ;;
-      *.mdc) put_mdc "$rules" ;;
-      *) put_block "$rules" ;;
+      *.mdc) put_mdc "$rules" || status=1 ;;
+      *) put_block "$rules" || status=1 ;;
     esac
-    case $id in claude) claude_notes ;; codex) say "note     Codex runs a new or changed hook only after you trust it: /hooks in Codex" ;; esac
-  done
+    case $id in
+      claude) claude_notes ;;
+      codex) codex_hooks_on "$dir/config.toml" || status=1
+             say "note     Codex runs a new or changed hook only after you trust it: /hooks in Codex" ;;
+    esac
+  done <<EOF
+$(clients)
+EOF
+  if [ $# -gt 0 ]; then
+    json_tool install "$@"; r=$?
+    if [ $r = 3 ]; then
+      while [ $# -ge 3 ]; do err "MISSING  $1: no Python 3 to merge $2; add the hooks by hand (MEM.md, \"Agent credit guard\")"; shift 3; done
+    fi
+    [ $r = 0 ] || status=1
+  fi
   return $status
 }
 
 PROJECT_FILES='CLAUDE.md AGENTS.md GEMINI.md QWEN.md .github/copilot-instructions.md .windsurfrules'
 
 cmd_install_project() {
+  status=0
   [ $# -gt 0 ] || set -- .
   for r in "$@"; do
-    top=$(repo_top "$r") || { err "$r is not a git repository"; continue; }
+    top=$(repo_top "$r") || { err "MISSING  $r is not a git repository"; status=1; continue; }
     credit_allowed "$top" && { say "skipped  $top: MEM.config.md sets agent_credit: true"; continue; }
-    for f in $PROJECT_FILES; do [ ! -f "$top/$f" ] || put_block "$top/$f"; done
-    [ ! -d "$top/.cursor/rules" ] || put_mdc "$top/.cursor/rules/mem-agent-credit.mdc"
+    for f in $PROJECT_FILES; do [ ! -f "$top/$f" ] || put_block "$top/$f" || status=1; done
+    [ ! -d "$top/.cursor/rules" ] || put_mdc "$top/.cursor/rules/mem-agent-credit.mdc" || status=1
   done
+  return $status
 }
 
 check_machine() {   # prints one line per item; ok / MISSING / note
@@ -787,18 +965,31 @@ check_machine() {   # prints one line per item; ok / MISSING / note
   gh=$(git config --global --type=path --get core.hooksPath 2>/dev/null) && [ -n "$gh" ] && {
     if hook_ok "$(posix_path "$gh")" commit-msg && hook_ok "$(posix_path "$gh")" pre-push; then say "ok       global core.hooksPath $gh"
     else say "MISSING  global core.hooksPath $gh has no current guard hooks"; fi; }
-  clients | while IFS='|' read -r id dir hooks kind rules; do
+  set --
+  while IFS='|' read -r id dir hooks kind rules; do
     [ -d "$dir" ] || continue
-    if [ "$hooks" != - ]; then
-      if client_ok "$id" "$hooks" "$kind"; then say "ok       $id hooks $hooks"; else say "MISSING  $id hooks $hooks"; fi
-    else say "note     $id has no command hook MEM can use: git hooks and its instruction file guard it"; fi
+    case $kind in
+      claude|keyed|bare|cursor) set -- "$@" "$id" "$(native "$hooks")" "$kind" ;;
+      plugin) if client_ok "$id" "$hooks" "$kind"; then say "ok       $id hooks $hooks"; else say "MISSING  $id hooks $hooks"; fi ;;
+      *) say "note     $id has no command hook MEM can use: git hooks and its instruction file guard it" ;;
+    esac
     if [ "$rules" != - ]; then
       if block_ok "$rules"; then say "ok       $id rule $rules"; else say "MISSING  $id rule $rules"; fi
     fi
-    if [ "$id" = claude ]; then
-      n=$(claude_notes_missing)
-      if [ "$n" = 0 ]; then say "ok       claude project notes"; else say "MISSING  claude project notes in $n project memories"; fi
-    fi
+    case $id in
+      claude) n=$(claude_notes_missing)
+              if [ "$n" = 0 ]; then say "ok       claude project notes"; else say "MISSING  claude project notes in $n project memories"; fi ;;
+      codex) ! codex_hooks_off "$dir/config.toml" || say "MISSING  codex hooks are switched off: [features] hooks = false in $dir/config.toml" ;;
+    esac
+  done <<EOF
+$(clients)
+EOF
+  [ $# -gt 0 ] || return 0
+  json_tool check "$@"
+  [ $? = 3 ] || return 0
+  while [ $# -ge 3 ]; do   # no Python: the lighter check
+    if client_ok "$1" "$(posix_path "$2")" "$3"; then say "ok       $1 hooks $2"; else say "MISSING  $1 hooks $2"; fi
+    shift 3
   done
 }
 
@@ -812,6 +1003,15 @@ check_repo() {   # TOP
     [ -f "$top/$f" ] || continue
     if block_ok "$top/$f"; then say "ok       $top: rule in $f"; else say "MISSING  $top: rule in $f (install-project)"; fi
   done
+  # A project's own settings can switch every hook off for the agents working in it; that is for the user to change.
+  for f in .claude/settings.json .claude/settings.local.json; do
+    if [ -f "$top/$f" ] && grep -Eq '"disableAllHooks"[[:space:]]*:[[:space:]]*true' "$top/$f"; then
+      say "MISSING  $top: $f sets disableAllHooks: true, which switches off the guard's agent hooks - ask the user"
+    fi
+  done
+  if codex_hooks_off "$top/.codex/config.toml"; then
+    say "MISSING  $top: .codex/config.toml sets [features] hooks = false, which switches off the guard's agent hooks - ask the user"
+  fi
 }
 
 cmd_check() {
@@ -839,7 +1039,8 @@ cmd_session_check() {
   [ -n "$cwd" ] && cwd=$(posix_path "$cwd") || cwd=.
   [ "$(file_version "$GUARD")" = "$MEM_GUARD_VERSION" ] && SELF=$GUARD
   notes=
-  if top=$(repo_top "$cwd") && ! credit_allowed "$top"; then
+  top=$(repo_top "$cwd") || top=
+  if [ -n "$top" ] && ! credit_allowed "$top"; then
     h=$(hooks_dir "$top")
     if ! { hook_ok "$h" commit-msg && hook_ok "$h" pre-push; }; then
       if install_hooks_into "$h" "$top" >/dev/null 2>&1; then notes="installed the git hooks in $top."
@@ -848,8 +1049,12 @@ cmd_session_check() {
   fi
   [ "$client" != claude ] || claude_notes >/dev/null 2>&1
   missing=$(check_machine 2>/dev/null | grep '^MISSING' | sed 's/^MISSING  //' | head -n 8 | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+  inrepo=
+  [ -z "$top" ] || inrepo=$(check_repo "$top" 2>/dev/null | grep '^MISSING' | grep -v ': git hooks (' | sed 's/^MISSING  //' |
+    head -n 4 | tr '\n' ';' | sed 's/;$//; s/;/; /g')
   text=
   [ -z "$notes" ] || text="$MARK: $notes"
+  [ -z "$inrepo" ] || text="${text:+$text }$MARK: missing in this repository - $inrepo."
   [ -z "$missing" ] || text="${text:+$text }$MARK: missing on this machine - $missing. Tell the user, and with their approval run: sh \"$(native "$GUARD")\" install"
   [ -n "$text" ] || exit 0
   case $client in

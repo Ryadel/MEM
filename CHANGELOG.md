@@ -14,12 +14,15 @@ MEM uses `MAJOR.MINOR.BUILD` versioning. Version-to-version migration steps are 
   false` instead of only stating it. Installed once per user account in `~/.mem/guard/`: `commit-msg` and `pre-push`
   hooks in each repository, chained with the hooks already there, and in a git template (`init.templateDir`) for
   repositories created or cloned later — never a global `core.hooksPath`; pre-command hooks that refuse a commit, tag,
-  push or pull request command crediting an AI, any co-author trailer, `--no-verify` and tampering with the hooks
-  (Claude Code, Codex, Factory Droid, Qwen Code, Cursor, OpenCode, Kilo Code); a session-start check and a per-prompt
+  push or pull request command crediting an AI, any co-author trailer, `--no-verify` and tampering with the hooks,
+  and a forge's MCP tool call (pull request, merge, commit) whose title, body or message credits an AI (Claude Code,
+  Codex, Factory Droid, Qwen Code, Cursor, OpenCode, Kilo Code); a session-start check and a per-prompt
   reminder; the rule at the top of each client's global instruction file and of the project's own instruction files;
   a note in every Claude Code project memory; Claude Code's `attribution` emptied and `includeCoAuthoredBy: false`.
-  Settings files are merged, backed up and left alone when current. A repository with `agent_credit: true` gets no
-  git hooks.
+  Settings files are merged, backed up and left alone when current; a setting that switches every hook off is set
+  back on. A repository whose committed `MEM.config.md` sets `agent_credit: true` gets no git hooks.
+- `mem-guard.sh check`: a part is `ok` only when `install` would leave it unchanged — hook files compared whole,
+  clients' settings read as JSON, hooks switched off reported.
 - `MEM GUARD`: checks the guard on the machine and in the project's repositories, and offers to install what is
   missing.
 
