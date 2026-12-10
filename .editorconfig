@@ -1,0 +1,8 @@
+root = true
+
+# No end_of_line here: each checkout keeps its platform's line endings (see .gitattributes).
+[*]
+charset = utf-8
+
+[*.sh]
+end_of_line = lf
