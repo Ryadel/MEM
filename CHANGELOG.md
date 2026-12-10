@@ -4,7 +4,7 @@ All notable MEM changes are documented in this file.
 
 MEM uses `MAJOR.MINOR.BUILD` versioning. Version-to-version migration steps are documented in [MEM.upgrade.md](MEM.upgrade.md).
 
-## 1.4.2 - 2026-12-09
+## 1.4.2 - 2026-12-10
 
 "Agent credit guard".
 
