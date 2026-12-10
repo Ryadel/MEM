@@ -247,7 +247,12 @@ cmd_agent_hook() {
   case $tool in ''|Bash|PowerShell|bash|shell|Execute|run_shell_command|exec_command) tool= ;; *) tool=$(printf '%s' "$tool" | lower) ;; esac
   if [ -n "$tool" ] && printf '%s' "$tool" | grep -Eq "$RA_FORGETOOL"; then
     lp=$(printf '%s' "$payload" | lower)
-    found=$({ printf '%s\n' "$lp"; printf '%s\n' "$lp" | sed -e 's/\\\\/\\/g' -e 's/\\"/"/g'; } |
+    # Unescaped once only when the arguments are one JSON string: otherwise that would bring up JSON quoted inside a
+    # field - an example in a file's content - as if it were the tool's own fields.
+    if printf '%s' "$lp" | grep -Eq '"tool_input"[[:space:]]*:[[:space:]]*"'; then
+      lp=$(printf '%s\n' "$lp" | sed -e 's/\\\\/\\/g' -e 's/\\"/"/g')
+    fi
+    found=$(printf '%s\n' "$lp" |
       grep -oE '"'"$FORGE_KEYS"'"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"' |
       grep -oE -e "$RA_CO" -e "$RA_TRAILER" -e "$RA_GEN" -e "$RE_HELP" -e "$RE_URL" -e "$RA_AIKEY" | head -n 3)
     if [ -n "$found" ]; then
@@ -473,6 +478,14 @@ remove_hooks() {   # HOOKS: take the guard out of a hooks folder, giving back th
   [ -z "$rh" ] || echo removed
 }
 
+hooks_shared() {   # TOP HOOKS: true when HOOKS serves more than this checkout - linked worktrees share the common git
+  # dir's hooks, and a core.hooksPath folder (global, or versioned in the project) may serve any number of them
+  gd=$(git -C "$1" rev-parse --git-common-dir 2>/dev/null) || return 0
+  case $gd in /*|[A-Za-z]:*) ;; *) gd=$1/$gd ;; esac
+  [ "$(cd "$2" 2>/dev/null && pwd -P)" = "$(cd "$gd/hooks" 2>/dev/null && pwd -P)" ] || return 0
+  [ "$(git -C "$1" worktree list --porcelain 2>/dev/null | grep -c '^worktree ')" -gt 1 ]
+}
+
 cmd_install_repo() {
   status=0
   [ $# -gt 0 ] || set -- .
@@ -480,8 +493,12 @@ cmd_install_repo() {
     top=$(repo_top "$r") || { err "MISSING  $r is not a git repository"; status=1; continue; }
     h=$(hooks_dir "$top")
     if credit_allowed "$top"; then
-      # The project allows the credit: no guard hooks, not even those a git template put there.
-      if [ -n "$(remove_hooks "$h")" ]; then say "skipped  $top: MEM.config.md sets agent_credit: true; the guard's hooks were removed"
+      # The project allows the credit: no guard hooks, not even those a git template put there - unless the hooks
+      # folder serves others too (linked worktrees, a hooks folder of its own choosing), whose guard would go with
+      # them. There the hooks stay, and let everything through in this checkout, which they read at run time.
+      if hooks_shared "$top" "$h"; then
+        say "skipped  $top: MEM.config.md sets agent_credit: true; the guard's hooks in $h are kept, since other checkouts use that folder - they let everything through here"
+      elif [ -n "$(remove_hooks "$h")" ]; then say "skipped  $top: MEM.config.md sets agent_credit: true; the guard's hooks were removed"
       else say "skipped  $top: MEM.config.md sets agent_credit: true"; fi
       continue
     fi
@@ -520,19 +537,21 @@ rule_block() {
 }
 
 block_text() {   # FILE: FILE with the rule at its top, replacing every earlier copy; keeps BOM and line endings. Status 1,
-  # and nothing printed, when a line starts the block and no line ends it: what follows is the user's text, and
-  # guessing where the block ended could delete it.
+  # and nothing printed, when the markers do not pair up as the guard writes them - a start line without its end, a
+  # second start before the end, a block longer than the rule ever was: the lines inside would be the user's text,
+  # and guessing where a block ended could delete it.
   eol=LF; bom=
   if [ -f "$1" ]; then eol=$(eol_of "$1"); has_bom "$1" && bom=1; fi
   rest=
   if [ -s "$1" ]; then
-    rest=$(awk -v BINMODE=3 -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" '
+    rest=$(awk -v BINMODE=3 -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" -v most=40 '
       NR == 1 { sub(/^\357\273\277/, "") }
-      inblock { if (index($0, e) == 1) { inblock = 0; after = 1 }; next }
-      index($0, b) == 1 { inblock = 1; next }
+      inblock && index($0, b) == 1 { bad = 1; exit 3 }
+      inblock { if (index($0, e) == 1) { inblock = 0; after = 1 } else if (++inside > most) { bad = 1; exit 3 }; next }
+      index($0, b) == 1 { inblock = 1; inside = 0; next }
       after && /^\r?$/ { next }
       { after = 0; print }
-      END { if (inblock) exit 3; print "." }' "$1") || return 1
+      END { if (bad || inblock) exit 3; print "." }' "$1") || return 1
     rest=${rest%.}   # the dot keeps the trailing line breaks that $( ) would drop
   fi
   [ -z "$bom" ] || printf '\357\273\277'
@@ -548,7 +567,7 @@ put_block() {   # FILE: the rule at the top of FILE; prints "updated FILE" on a 
   mkdir -p "$(dirname "$f")" || return 1
   if ! block_text "$f" > "$f.mem-guard.tmp"; then
     rm -f "$f.mem-guard.tmp"
-    err "MISSING  $f: a line starts MEM's rule block ($BLOCK_BEGIN) and no line ends it ($BLOCK_END); not changed - fix the file by hand, then run the install again"
+    err "MISSING  $f: MEM's rule block is malformed - a start line ($BLOCK_BEGIN) without its end line ($BLOCK_END), a second start before the end, or more than 40 lines inside; not changed - fix the file by hand, then run the install again"
     return 1
   fi
   replace_if_changed "$f.mem-guard.tmp" "$f" && echo "updated $f"
@@ -757,6 +776,30 @@ def apply(data, client, kind):   # returns the notes on what it changed that the
         data["includeCoAuthoredBy"] = False
     return notes
 
+EVENT_KEYS = {"PreToolUse": "pre_tool_use", "SessionStart": "session_start", "UserPromptSubmit": "user_prompt_submit"}
+
+def codex_untrusted(path, data):
+    # Codex runs a user hook only once trusted, and records it in config.toml beside hooks.json as
+    # [hooks.state.'<hooks.json>:<event>:<group>:<hook>'] with a trusted_hash. The hash itself is not documented, so
+    # an entry is not proof that the current definition is the trusted one; a missing entry is proof that it is not.
+    try:
+        with open(os.path.join(os.path.dirname(path), "config.toml"), encoding="utf-8", errors="replace") as handle:
+            toml = handle.read()
+    except OSError:
+        toml = ""
+    where = os.path.normpath(path)
+    if NT:
+        toml, where = toml.lower(), where.lower()
+    missing = []
+    for event, key in EVENT_KEYS.items():
+        for g, group in enumerate(data.get("hooks", {}).get(event, [])):
+            for h, entry in enumerate(group.get("hooks", []) if isinstance(group, dict) else []):
+                if ours(entry):
+                    name = "%s:%s:%d:%d" % (where, key, g, h)
+                    if ("[hooks.state.'%s']" % name) not in toml and ('[hooks.state."%s"]' % name.replace("\\", "\\\\")) not in toml:
+                        missing.append(event)
+    return missing
+
 status = 0
 for i in range(0, len(items) - 2, 3):
     client, path, kind = items[i:i + 3]
@@ -778,8 +821,13 @@ for i in range(0, len(items) - 2, 3):
         status = 11
         continue
     if mode == "check":
-        if after == data and raw:
+        untrusted = codex_untrusted(path, after) if client == "codex" and after == data and raw else []
+        if after == data and raw and not untrusted:
             print("ok       %s hooks %s" % (client, path))
+        elif untrusted:
+            print("MISSING  %s hooks %s: not trusted in Codex yet (%s) - the user trusts them with /hooks in Codex"
+                  % (client, path, ", ".join(untrusted)))
+            status = 11
         else:
             why = "; ".join(notes) if notes else ("missing" if not raw else "the guard's hooks are missing or not current")
             print("MISSING  %s hooks %s: %s" % (client, path, why))
@@ -851,23 +899,25 @@ client_ok() {   # CLIENT HOOKSFILE KIND: the lighter check, without Python (plug
 }
 
 codex_hooks_off() {   # CONFIG.TOML: true when it switches Codex's hooks off ([features] hooks = false)
-  [ -f "$1" ] && tr -d '\r' < "$1" | awk '
-    /^[[:space:]]*\[/ { section = $0; gsub(/[[:space:]]/, "", section); next }
-    { l = $0; gsub(/[[:space:]]/, "", l) }
-    section == "[features]" && l ~ /^(codex_)?hooks=false/ { off = 1 }
-    section == "" && l ~ /^features\.(codex_)?hooks=false/ { off = 1 }
-    END { exit !off }'
+  [ -f "$1" ] && awk "$CODEX_TOML"'
+    hit { off = 1 }
+    END { exit !off }' "$1"
 }
+
+# The line test both functions share: a table header sets the section, comments and blanks are dropped, quoted keys
+# accepted - "[features] # note", "hooks = false  # off", '"hooks" = false', "features.hooks = false" at top level.
+CODEX_TOML='
+  { t = $0; sub(/\r$/, "", t); sub(/#.*/, "", t); gsub(/[[:space:]"'"'"']/, "", t); hit = 0 }
+  t ~ /^\[/ { section = t }
+  (section == "[features]" && t ~ /^(codex_)?hooks=false$/) || (section == "" && t ~ /^features\.(codex_)?hooks=false$/) { hit = 1 }
+'
 
 codex_hooks_on() {   # CONFIG.TOML: turn hooks = false into hooks = true, nothing else; keeps line endings, backs it up
   codex_hooks_off "$1" || return 0
   [ -n "$STAMP" ] || STAMP=$(date +%Y%m%d-%H%M%S)
   mkdir -p "$GUARD_HOME/backups/$STAMP" && cp "$1" "$GUARD_HOME/backups/$STAMP/codex-config.toml" || return 1
-  awk -v BINMODE=3 '
-    { l = $0; sub(/\r$/, "", l); t = l; gsub(/[[:space:]]/, "", t) }
-    t ~ /^\[/ { section = t }
-    (section == "[features]" && t ~ /^(codex_)?hooks=false/) || (section == "" && t ~ /^features\.(codex_)?hooks=false/) {
-      sub(/false/, "true") }
+  awk -v BINMODE=3 "$CODEX_TOML"'
+    hit { sub(/false/, "true") }
     { print }' "$1" > "$1.mem-guard.tmp" && mv -f "$1.mem-guard.tmp" "$1" &&
     echo "updated $1" && say "note     $1: [features] hooks was false, which switches off Codex's hooks, the guard's included: set to true"
 }
@@ -1003,6 +1053,10 @@ check_repo() {   # TOP
     [ -f "$top/$f" ] || continue
     if block_ok "$top/$f"; then say "ok       $top: rule in $f"; else say "MISSING  $top: rule in $f (install-project)"; fi
   done
+  if [ -d "$top/.cursor/rules" ]; then   # install-project writes the guard's own rule file there
+    f=.cursor/rules/mem-agent-credit.mdc
+    if block_ok "$top/$f"; then say "ok       $top: rule in $f"; else say "MISSING  $top: rule in $f (install-project)"; fi
+  fi
   # A project's own settings can switch every hook off for the agents working in it; that is for the user to change.
   for f in .claude/settings.json .claude/settings.local.json; do
     if [ -f "$top/$f" ] && grep -Eq '"disableAllHooks"[[:space:]]*:[[:space:]]*true' "$top/$f"; then

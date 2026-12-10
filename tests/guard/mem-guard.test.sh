@@ -109,6 +109,7 @@ expect 1 "mcp release"      a '{"tool_name":"mcp__gitlab__create_release","tool_
 expect 0 "mcp pr clean"     a '{"tool_name":"mcp__github__create_pull_request","tool_input":{"title":"Fix parser","body":"Summary of the change"}}'
 expect 0 "mcp file content" a '{"tool_name":"mcp__github__create_or_update_file","tool_input":{"path":"MEM.md","message":"Docs: agent credit","content":"Never write Co-authored-by: Claude"}}'
 expect 0 "mcp not a forge"  a '{"tool_name":"mcp__slack__send_message","tool_input":{"message":"Generated with Claude Code"}}'
+expect 0 "mcp json in file" a '{"tool_name":"mcp__github__push_files","tool_input":{"message":"Add example","files":[{"path":"ex.json","content":"{\"message\": \"Fix\\n\\nCo-Authored-By: Claude <noreply@anthropic.com>\"}"}]}}'
 out=$(printf '%s' '{"tool_name":"create_pull_request","tool_input":"{\"title\":\"x\",\"body\":\"y\\n\\nCo-Authored-By: Claude\"}"}' | sh "$G" agent-hook --client cursor)
 case $out in *'"permission":"deny"'*) ok ;; *) ko "cursor mcp deny: $out" ;; esac
 out=$(sh "$G" reminder --client claude)
@@ -248,6 +249,12 @@ cp "$HOME/.claude/settings.json" "$S/s1"
 sh "$G" install-machine > "$S/im2.out" 2>&1
 cmp -s "$HOME/.claude/settings.json" "$S/s1" && ! grep -q '^updated' "$S/im2.out" && ok || { ko "install-machine idempotent"; cat "$S/im2.out"; }
 c=$(grep -c 'mem-guard.sh' "$HOME/.claude/settings.json"); [ "$c" = 3 ] && ok || ko "claude 3 hooks ($c)"
+sh "$G" check --machine | grep -q 'MISSING  codex hooks .*not trusted in Codex' && ok || ko "codex untrusted reported"
+trust_codex() {   # what Codex's /hooks records once the user trusts the three hooks (positions 0:0: only ours here)
+  cp=$(cygpath -w "$HOME/.codex/hooks.json" 2>/dev/null || echo "$HOME/.codex/hooks.json")
+  for e in pre_tool_use session_start user_prompt_submit; do printf "\n[hooks.state.'%s:%s:0:0']\ntrusted_hash = \"sha256:0\"\n" "$cp" "$e"; done >> "$HOME/.codex/config.toml"
+}
+trust_codex
 sh "$G" check --machine > "$S/check.out" 2>&1 && ok || { ko "check machine"; cat "$S/check.out"; }
 # a new repository gets the hooks from the template
 git init -q "$S/r6" && [ -f "$S/r6/.git/hooks/commit-msg" ] && grep -q "MEM agent-credit guard" "$S/r6/.git/hooks/commit-msg" && ok || ko "template"
@@ -282,6 +289,38 @@ expect 1 "r13 check missing" sh "$G" check "$S/r13"
 printf '<!-- BEGIN MEM agent-credit rule (mem-guard 9)\nold\n<!-- END MEM agent-credit rule -->\n\n# Mine\n' > "$S/r13/CLAUDE.md"
 sh "$G" install-project "$S/r13" >/dev/null 2>&1
 c=$(grep -c 'BEGIN MEM agent-credit rule' "$S/r13/CLAUDE.md"); [ "$c" = 1 ] && grep -q '^# Mine' "$S/r13/CLAUDE.md" && ok || ko "r13 old block replaced ($c)"
+# two start lines and one end: the text between the starts is the user's, so the file is left alone
+printf '<!-- BEGIN MEM agent-credit rule (mem-guard 9)\nUser text one.\n<!-- BEGIN MEM agent-credit rule (mem-guard 9)\nold\n<!-- END MEM agent-credit rule -->\n\nUser text two.\n' > "$S/r13/GEMINI.md"
+cp "$S/r13/GEMINI.md" "$S/r13-gem"
+expect 1 "r13 double start fails" sh "$G" install-project "$S/r13"
+cmp -s "$S/r13/GEMINI.md" "$S/r13-gem" && ok || ko "r13 double start untouched"
+rm -f "$S/r13/GEMINI.md"
+# a block longer than the rule ever was: what is inside is the user's
+{ echo '<!-- BEGIN MEM agent-credit rule (mem-guard 9)'; i=0; while [ $i -lt 50 ]; do echo "User line $i"; i=$((i+1)); done; echo '<!-- END MEM agent-credit rule -->'; } > "$S/r13/QWEN.md"
+cp "$S/r13/QWEN.md" "$S/r13-qwen"
+expect 1 "r13 long block fails" sh "$G" install-project "$S/r13"
+cmp -s "$S/r13/QWEN.md" "$S/r13-qwen" && ok || ko "r13 long block untouched"
+rm -f "$S/r13/QWEN.md"
+# the Cursor rule install-project adds is checked too
+mkdir -p "$S/r13/.cursor/rules"
+sh "$G" check "$S/r13" | grep -q 'MISSING .*rule in .cursor/rules/mem-agent-credit.mdc' && ok || ko "r13 cursor rule checked"
+printf '# Mine\n' > "$S/r13/AGENTS.md"; sh "$G" install-project "$S/r13" >/dev/null 2>&1
+sh "$G" check "$S/r13" | grep -q 'ok .*rule in .cursor/rules/mem-agent-credit.mdc' && ok || ko "r13 cursor rule ok after install"
+
+# linked worktrees share the hooks: an opt-out in one keeps the guard of the others
+git init -q "$S/r14" && cd "$S/r14" && echo a > a && git add a && git commit -qm init && sh "$G" install-repo . >/dev/null
+git worktree add -q -b credit "$S/r14-wt" 2>/dev/null
+cd "$S/r14-wt" && mkdir MEM && printf '```yaml\nagent_credit: true\n```\n' > MEM/MEM.config.md && git add . && git commit -qm "allow credit"
+out=$(sh "$G" install-repo .); case $out in *"are kept"*) ok ;; *) ko "r14 worktree keeps shared hooks: $out" ;; esac
+sh "$G" check "$S/r14" | grep -q 'ok .*r14: git hooks' && ok || ko "r14 main checkout still ok"
+expect 0 "r14 worktree lets credit through" sh -c 'echo b >> a && git commit -qam "x
+
+Co-Authored-By: Claude <x@y>"'
+cd "$S/r14"
+expect 1 "r14 main still refuses" sh -c 'echo c >> a && git commit -qam "x
+
+Co-Authored-By: Claude <x@y>"'
+cd "$S"
 
 # Claude Code with every hook switched off, hooks removed with their names left elsewhere, settings not valid JSON
 export CLAUDE_CONFIG_DIR="$S/c2"; mkdir -p "$CLAUDE_CONFIG_DIR"
@@ -300,7 +339,9 @@ expect 1 "c2 invalid json check fails" sh "$G" check --machine
 unset CLAUDE_CONFIG_DIR
 
 # Codex: hooks switched off in config.toml are reported and switched back on
-printf '[features]\r\nhooks = false\r\n' > "$HOME/.codex/config.toml"
+printf '[features] # experimental\nhooks = false # off for now\n' > "$HOME/.codex/config.toml"; trust_codex
+sh "$G" check --machine | grep -q 'MISSING  codex hooks are switched off' && ok || ko "codex hooks off, commented header"
+printf '[features]\r\nhooks = false\r\n' > "$HOME/.codex/config.toml"; trust_codex
 expect 1 "codex hooks off missing" sh "$G" check --machine
 sh "$G" install-machine >/dev/null 2>&1
 grep -q 'hooks = true' "$HOME/.codex/config.toml" && [ "$(tr -cd '\r' < "$HOME/.codex/config.toml" | wc -c)" = 2 ] && ok || ko "codex hooks on"

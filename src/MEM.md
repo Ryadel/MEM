@@ -1051,7 +1051,9 @@ The guard never sets `core.hooksPath`: set globally, it silences every repositor
 refuse to install under it. Where a repository's hooks folder is versioned in its working tree, the guard writes
 nothing there, since that would change the project for everyone: it reports it, and the agent asks the user. A
 repository whose `MEM.config.md` sets `agent_credit: true`, committed and unchanged since, gets no git hooks:
-`install-repo` removes those a git template put there, and the hooks themselves let everything through in it. A
+`install-repo` removes those a git template put there, and the hooks themselves let everything through in it. Where
+the hooks folder serves other checkouts too — linked worktrees share it, and so may a `core.hooksPath` folder — the
+hooks stay, for the others' sake, and still let everything through in this checkout. A
 setting written but not committed does not count, so an agent cannot switch the guard off by writing the file. The
 agent hooks are per machine and apply everywhere.
 
@@ -1088,12 +1090,17 @@ Installing:
 - `check [<repository>...]` — what is missing, on the machine and in each repository; `MEM GUARD` runs it. A part is
   `ok` only when `install` would leave it as it is: a hook file is compared whole with the hook the guard writes, a
   client's settings are read as JSON, and a setting that switches hooks off — globally, or in a project's
-  `.claude/settings.json`, `.claude/settings.local.json` or `.codex/config.toml` — is reported as missing.
+  `.claude/settings.json`, `.claude/settings.local.json` or `.codex/config.toml` — is reported as missing, and so
+  is a Codex hook with no trust entry in `config.toml`: Codex runs it only after the user trusts it with `/hooks`.
+  A rule block whose markers do not pair up — a start without its end, a second start before the end, more than
+  40 lines inside — is left untouched and reported, since the lines inside could be the user's.
 
 A person can still bypass the git hooks with `--no-verify`: the guard binds agents, and a person's own commit is
 theirs. An agent's file-editing tools could still change a hook or a client's settings; the session check reports it
 and reinstalls the repository's hooks. Factory Droid and Qwen Code get the plain command form; on Windows MEM does
-not know which shell they start, so `check` cannot prove that their hooks run there.
+not know which shell they start, so `check` cannot prove that their hooks run there. Codex's trust hash is not
+documented: a missing entry proves a hook untrusted, but an entry left from an earlier definition is not detected,
+so after a guard update that changes Codex's hooks the user trusts them again.
 
 ## Agent temporary files
 

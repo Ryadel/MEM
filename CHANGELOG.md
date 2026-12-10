@@ -22,7 +22,8 @@ MEM uses `MAJOR.MINOR.BUILD` versioning. Version-to-version migration steps are 
   Settings files are merged, backed up and left alone when current; a setting that switches every hook off is set
   back on. A repository whose committed `MEM.config.md` sets `agent_credit: true` gets no git hooks.
 - `mem-guard.sh check`: a part is `ok` only when `install` would leave it unchanged — hook files compared whole,
-  clients' settings read as JSON, hooks switched off reported.
+  clients' settings read as JSON, hooks switched off and Codex hooks not yet trusted reported. A malformed rule
+  block is left untouched.
 - `MEM GUARD`: checks the guard on the machine and in the project's repositories, and offers to install what is
   missing.
 
