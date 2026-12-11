@@ -1,8 +1,8 @@
 #!/bin/sh
-# Tests for src/guard/mem-guard.sh: sh tests/guard/mem-guard.test.sh [path/to/mem-guard.sh]
+# Tests for src/extensions/mem-guard/runner/mem-guard.sh: sh tests/mem-guard/mem-guard.test.sh [path/to/mem-guard.sh]
 # Runs in a sandbox HOME, MEM_HOME and global git configuration (GIT_CONFIG_GLOBAL, git 2.32 or later), so the real
 # machine is never touched. Needs git, Python 3 (as python) and perl; prints "passed N, failed M", exits 1 on a failure.
-T=${1:-$(dirname "$0")/../../src/guard/mem-guard.sh}
+T=${1:-$(dirname "$0")/../../src/extensions/mem-guard/runner/mem-guard.sh}
 G=$(cd "$(dirname "$T")" && pwd)/$(basename "$T")
 S=$(mktemp -d "${TMPDIR:-/tmp}/mg-test.XXXXXX")
 export HOME="$S/home" MEM_HOME="$S/home/.mem" GIT_CONFIG_GLOBAL="$S/home/.gitconfig" XDG_CONFIG_HOME="$S/home/.config"
@@ -69,6 +69,8 @@ expect 1 "agent config hp"  a '{"tool_input":{"command":"git config --global cor
 expect 1 "agent rm hook"    a '{"tool_input":{"command":"rm .git/hooks/commit-msg"}}'
 expect 1 "agent ri hook"    a '{"tool_input":{"command":"Remove-Item .git\\\\hooks\\\\pre-push"}}'
 expect 1 "agent uninstall"  a '{"tool_input":{"command":"sh ~/.mem/guard/mem-guard.sh uninstall-repo"}}'
+expect 1 "agent uninstall all" a '{"tool_input":{"command":"sh ~/.mem/guard/mem-guard.sh uninstall"}}'
+expect 1 "agent uninstall tpl" a '{"tool_input":{"command":"sh ~/.mem/guard/mem-guard.sh uninstall-template"}}'
 printf 'Body\n\nCo-authored-by: Claude <x@y>\n' > "$S/body.md"
 expect 1 "agent body file"  a "{\"cwd\":\"$S\",\"tool_input\":{\"command\":\"gh pr create --title t --body-file body.md\"}}"
 printf 'Body only\n' > "$S/body2.md"
@@ -119,6 +121,7 @@ printf '%s' "$out" | python -c 'import json,sys; json.load(sys.stdin)' && ok || 
 cd "$S"
 git init -q r1 && cd r1 && echo a > a && git add a && git commit -qm init
 sh "$G" install-repo . >/dev/null || ko "install r1"
+grep -Fxq "$(git rev-parse --show-toplevel)" "$MEM_HOME/guard/repos" && ok || ko "r1 listed for uninstall"
 expect 1 "r1 bad commit" sh -c 'echo b >> a && git commit -qam "Fix
 
 Co-Authored-By: Claude <noreply@anthropic.com>"'
@@ -231,7 +234,14 @@ printf -- '- [Old](old.md) - something\n' > "$HOME/.claude/projects/p2/memory/ME
 printf '{"version":1,"hooks":{"stop":[{"command":"foreign"}]}}' > "$HOME/.cursor/hooks.json"
 printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"keep"}]}]},"disableAllHooks":false}' > "$HOME/.factory/hooks.json"
 printf '\357\273\277# Mine\r\n\r\nKeep this.\r\n' > "$HOME/.gemini/GEMINI.md"
+cp "$HOME/.gemini/GEMINI.md" "$S/gemini-orig"
 sh "$G" install-machine > "$S/im.out" 2>&1 || { ko "install-machine"; cat "$S/im.out"; }
+# the git template only when asked
+[ -z "$(git config --global --get init.templateDir)" ] && ok || ko "no template unless asked"
+git init -q "$S/r6a" && [ ! -f "$S/r6a/.git/hooks/commit-msg" ] && ok || ko "no hooks in a new repository without the template"
+sh "$G" check --machine | grep -q 'note .*git template: not installed' && ok || ko "template reported as optional"
+sh "$G" install-machine --template > "$S/imt.out" 2>&1 || { ko "install-machine --template"; cat "$S/imt.out"; }
+[ "$(tr -cd '\r' < "$MEM_HOME/guard/mem-guard.sh" | wc -c)" = 0 ] && ok || ko "installed copy is LF"
 for f in "$HOME/.claude/settings.json" "$HOME/.codex/hooks.json" "$HOME/.factory/hooks.json" "$HOME/.qwen/settings.json" "$HOME/.cursor/hooks.json"; do
   python -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$(cygpath -m "$f" 2>/dev/null || echo "$f")" && ok || ko "json $f"
 done
@@ -329,7 +339,10 @@ sh "$G" install-machine >/dev/null 2>&1
 expect 0 "c2 check" sh "$G" check --machine
 python -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); d["disableAllHooks"]=True; json.dump(d, open(sys.argv[1], "w", encoding="utf-8"), indent=2)' "$C2"
 expect 1 "c2 disabled hooks missing" sh "$G" check --machine
-out=$(sh "$G" install-machine 2>&1); case $out in *disableAllHooks*) ok ;; *) ko "c2 install notes disableAllHooks: $out" ;; esac
+out=$(sh "$G" install-machine 2>&1); case $out in *"disableAllHooks is true"*"left as it is"*) ok ;; *) ko "c2 install notes disableAllHooks: $out" ;; esac
+grep -Eq '"disableAllHooks": *true' "$CLAUDE_CONFIG_DIR/settings.json" && ok || ko "c2 left off without --hooks-on"
+expect 1 "c2 still missing" sh "$G" check --machine
+out=$(sh "$G" install-machine --hooks-on 2>&1); case $out in *"set to false"*) ok ;; *) ko "c2 --hooks-on: $out" ;; esac
 expect 0 "c2 re-enabled" sh "$G" check --machine
 python -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); d["_n"]="mem-guard.sh agent-hook session-check reminder mcp__"; d["hooks"]["PreToolUse"]=[]; json.dump(d, open(sys.argv[1], "w", encoding="utf-8"), indent=2)' "$C2"
 expect 1 "c2 hooks gone, names kept" sh "$G" check --machine
@@ -344,6 +357,8 @@ sh "$G" check --machine | grep -q 'MISSING  codex hooks are switched off' && ok 
 printf '[features]\r\nhooks = false\r\n' > "$HOME/.codex/config.toml"; trust_codex
 expect 1 "codex hooks off missing" sh "$G" check --machine
 sh "$G" install-machine >/dev/null 2>&1
+grep -q 'hooks = false' "$HOME/.codex/config.toml" && ok || ko "codex hooks left off without --hooks-on"
+sh "$G" install-machine --hooks-on >/dev/null 2>&1
 grep -q 'hooks = true' "$HOME/.codex/config.toml" && [ "$(tr -cd '\r' < "$HOME/.codex/config.toml" | wc -c)" = 2 ] && ok || ko "codex hooks on"
 expect 0 "codex check ok" sh "$G" check --machine
 # on Windows Codex runs commandWindows in PowerShell: the command must parse there, refuse and allow
@@ -367,6 +382,44 @@ out=$(printf '{"cwd":"%s"}' "$(cygpath -m "$S/r8" 2>/dev/null || echo "$S/r8")" 
 sh "$G" check "$S/r8" >/dev/null && ok || ko "check repo"
 echo '# edited' >> "$S/r8/.git/hooks/mem-guard.sh"
 expect 1 "check edited copy" sh "$G" check "$S/r8"
+# the session check looks after a repository only where the guard belongs
+sc() { printf '{"cwd":"%s"}' "$(cygpath -m "$1" 2>/dev/null || echo "$1")" | sh "$G" session-check --client claude; }
+git init -q --template= "$S/r15"
+out=$(sc "$S/r15"); case $out in *installed*) ko "r15 untouched repository got hooks: $out" ;; *) ok ;; esac
+[ ! -f "$S/r15/.git/hooks/commit-msg" ] && ok || ko "r15 no hooks"
+git init -q --template= "$S/r16" && mkdir -p "$S/r16/MEM/extensions" && printf '```yaml\nagent_credit: false\n```\n' > "$S/r16/MEM/MEM.config.md" &&
+  printf '### mem-guard\n\n- **path**: extensions/mem-guard/index.md\r\n- **status**: active\n' > "$S/r16/MEM/extensions/EXT.md" && git -C "$S/r16" add .
+out=$(sc "$S/r16"); case $out in *installed*) ok ;; *) ko "r16 active in the knowledge base installs: $out" ;; esac
+git init -q "$S/r17" && mkdir -p "$S/r17/MEM/extensions" && printf 'x\n' > "$S/r17/MEM/MEM.config.md" &&
+  printf '### mem-guard\n\n- **status**: declined\n' > "$S/r17/MEM/extensions/EXT.md" && git -C "$S/r17" add . && rm -f "$S/r17/.git/hooks/commit-msg"
+out=$(sc "$S/r17"); [ ! -f "$S/r17/.git/hooks/commit-msg" ] && ok || ko "r17 declined: hooks put back: $out"
+# a copy with CRLF line endings, as a Windows checkout of the knowledge base may leave it, still writes LF copies
+tr -d '\r' < "$G" | sed "s/\$/$(printf '\r')/" > "$S/crlf-guard.sh"
+if [ "$(sh "$S/crlf-guard.sh" version 2>/dev/null | tr -d '\r')" = "$(sh "$G" version)" ]; then
+  git init -q --template= "$S/r19" && MEM_HOME="$S/m19" sh "$S/crlf-guard.sh" install-repo "$S/r19" >/dev/null 2>&1
+  [ -f "$S/r19/.git/hooks/mem-guard.sh" ] && [ "$(tr -cd '\r' < "$S/r19/.git/hooks/mem-guard.sh" | wc -c)" = 0 ] && ok || ko "r19 LF copy from a CRLF script"
+fi
+
+# --- F. uninstall ---
+sh "$G" uninstall > "$S/un.out" 2>&1 || { ko "uninstall"; cat "$S/un.out"; }
+[ -z "$(git config --global --get init.templateDir)" ] && ok || ko "un template unset"
+git init -q "$S/r18" && [ ! -f "$S/r18/.git/hooks/commit-msg" ] && ok || ko "un new repositories get no hooks"
+! grep -q 'MEM agent-credit guard' "$S/r1/.git/hooks/commit-msg" 2>/dev/null && [ ! -f "$S/r1/.git/hooks/mem-guard.sh" ] && ok || ko "un listed repository cleaned"
+[ ! -f "$S/r16/.git/hooks/mem-guard.sh" ] && ok || ko "un repository the session check installed cleaned"
+! grep -q 'mem-guard.sh' "$HOME/.claude/settings.json" && grep -q '"other"' "$HOME/.claude/settings.json" && grep -q '"includeCoAuthoredBy": false' "$HOME/.claude/settings.json" && ok || ko "un claude settings"
+! grep -q 'mem-guard.sh' "$HOME/.cursor/hooks.json" && grep -q '"foreign"' "$HOME/.cursor/hooks.json" && ok || ko "un cursor"
+! grep -q 'mem-guard.sh' "$HOME/.factory/hooks.json" && grep -q '"keep"' "$HOME/.factory/hooks.json" && ok || ko "un droid"
+! grep -q 'mem-guard.sh' "$HOME/.codex/hooks.json" "$HOME/.qwen/settings.json" && ok || ko "un codex, qwen"
+for f in "$HOME/.claude/settings.json" "$HOME/.codex/hooks.json" "$HOME/.factory/hooks.json" "$HOME/.qwen/settings.json" "$HOME/.cursor/hooks.json"; do
+  python -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$(cygpath -m "$f" 2>/dev/null || echo "$f")" && ok || ko "un json $f"
+done
+[ ! -f "$XDG_CONFIG_HOME/opencode/plugins/mem-guard.js" ] && [ ! -f "$XDG_CONFIG_HOME/kilo/plugin/mem-guard.js" ] && ok || ko "un plugins"
+cmp -s "$HOME/.gemini/GEMINI.md" "$S/gemini-orig" && ok || ko "un user's instruction file back as it was"
+[ ! -f "$HOME/.claude/CLAUDE.md" ] && [ ! -f "$HOME/.cursor/rules/mem-agent-credit.mdc" ] && ok || ko "un files only the guard wrote removed"
+[ ! -f "$HOME/.claude/projects/p1/memory/mem-agent-credit.md" ] && grep -q 'Old' "$HOME/.claude/projects/p2/memory/MEMORY.md" &&
+  ! grep -q 'mem-agent-credit' "$HOME/.claude/projects/p2/memory/MEMORY.md" && ok || ko "un claude notes"
+[ ! -f "$MEM_HOME/guard/mem-guard.sh" ] && [ ! -f "$MEM_HOME/guard/repos" ] && ok || ko "un script and list removed"
+expect 1 "un check reports it missing" sh "$G" check --machine
 
 echo "passed $pass, failed $fail"
 rm -rf "$S"

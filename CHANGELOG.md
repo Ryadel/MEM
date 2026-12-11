@@ -4,6 +4,46 @@ All notable MEM changes are documented in this file.
 
 MEM uses `MAJOR.MINOR.BUILD` versioning. Version-to-version migration steps are documented in [MEM.upgrade.md](MEM.upgrade.md).
 
+## 1.5.0 - 2026-12-11
+
+"The guard becomes an extension".
+
+### Added
+
+- **`mem-guard` 1.5.0**, a new extension: the agent-credit guard of 1.4.2, moved out of the core
+  (`src/extensions/mem-guard/runner/mem-guard.sh`; the version continues the script's). Installed only when the user
+  chooses it — from the catalogue, by `MEM GUARD INSTALL` or by the upgrade — and on each machine, which asks once
+  per session and remembers a refusal (`~/.mem/guard/declined`). Commands `MEM GUARD` (`CHECK`, `INSTALL`, `REMOVE`).
+- `mem-guard.sh uninstall`: takes out everything the install added — agent hooks and plugins, rule blocks (a file
+  that held only the rule is deleted), Claude Code notes, the git template, the script, and the git hooks of every
+  repository listed in `~/.mem/guard/repos`, which `install-repo` and the session check now keep. Settings backups and
+  Claude Code's attribution settings stay. `uninstall-template` removes the template alone. Both are the user's to
+  run: the agent hooks refuse them from an agent.
+
+### Changed
+
+- **Git template**: optional (`install-machine --template`), since it reaches every repository created later, MEM's
+  or not; a template that already holds the guard's hooks is kept current. `check` reports it as a note while it is not
+  chosen.
+- **Hooks switched off**: `disableAllHooks: true` and Codex's `[features] hooks = false` are set back on only with
+  `--hooks-on`, after the user agrees; without it they are reported, not changed.
+- **Session check**: refreshes a repository's git hooks only where the guard belongs — its knowledge base registers
+  mem-guard `active`, or the guard was installed there before and no knowledge base there registers it `disabled` or
+  `declined`. Other repositories are left alone.
+- Copies of the script are written with `LF` line endings, whatever a checkout of the knowledge base did to it.
+- **Core**: "Agent credit" keeps the rule, now with the duty never to bypass a hook that refuses a credit line; the
+  "Agent credit guard" section, the bootstrap rule on the session check, the guard's part of "Updating MEM" and of
+  first-time initialization are gone. `MEM LINT` runs mem-guard's check when the extension is active.
+
+### Removed
+
+- The core command `MEM GUARD` (now mem-guard's) and `src/guard/mem-guard.sh` (now
+  `src/extensions/mem-guard/runner/mem-guard.sh`).
+
+### Configuration
+
+- Removed `mem_guard_url`.
+
 ## 1.4.2 - 2026-12-10
 
 "Agent credit guard".

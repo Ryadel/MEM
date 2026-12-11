@@ -237,3 +237,26 @@ extensions/mem-optimize/runner/opencode-plugin.js
 The project scope's setup log, settings backups and runtime state live under `extensions/mem-optimize/custom/`,
 never listed here; the runtime state folder carries its own `.gitignore`. The user scope's live outside the repository,
 in `~/.mem/mem-optimize/`.
+
+### mem-guard
+
+- **version**: 1.5.0
+- **provides**: `GUARD` (subcommands `CHECK`, `INSTALL`, `REMOVE`), and enforcement of `agent_credit: false`
+- **precedence**: base
+- **external actions**: yes - the agents' settings and global instruction files, Claude Code's project memories,
+  `~/.mem/guard/`, the git hooks of the project's repositories; with the template option, `init.templateDir` in the
+  global git configuration
+- **executable content**: yes - `runner/mem-guard.sh` (POSIX sh; Python 3 only to merge the agents' JSON settings)
+- **default mode**: may-write (only after the user confirms what it changes)
+- **summary**: refuse any line crediting an AI agent, model or tool in commits, tags, pushes and pull requests,
+  whichever agent writes it — git hooks in the project's repositories, hooks in Claude Code, Codex, Factory Droid,
+  Qwen Code, Cursor, OpenCode and Kilo Code, the rule in their instruction files; removable with one command. Requires
+  MEM 1.5.0.
+- **base files**:
+
+```text
+extensions/mem-guard/index.md
+extensions/mem-guard/runner/mem-guard.sh
+```
+
+mem-guard has no `custom/` layer. Its machine state lives outside the repository, in `~/.mem/guard/`.

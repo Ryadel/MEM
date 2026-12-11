@@ -1,14 +1,14 @@
 #!/bin/sh
-# mem-guard.sh - the MEM agent-credit guard. Part of the MEM core: see MEM.md, "Agent credit guard".
+# mem-guard.sh - the agent-credit guard of the MEM extension mem-guard: see extensions/mem-guard/index.md.
 #
 # With agent_credit: false, MEM's default, no line crediting an AI agent, model or tool may reach version control:
 # no co-author trailer naming one, no "Generated with" line, no session link. A written rule is not enough, because
 # tools add such lines by default and agents type them by habit; this script turns the rule into checks that refuse
-# them, whichever agent is at work:
+# them, whichever agent is at work. Optional: nothing is installed unless the user asks, and uninstall takes it out.
 #
-#   git     commit-msg and pre-push hooks in each repository, and in a git template directory for repositories
-#           created or cloned later (init.templateDir). An existing hook is kept and still runs. core.hooksPath is
-#           never set: it would silence every repository's own hooks.
+#   git     commit-msg and pre-push hooks in each repository it is installed into; with --template, also in a git
+#           template directory for repositories created or cloned later (init.templateDir). An existing hook is
+#           kept and still runs. core.hooksPath is never set: it would silence every repository's own hooks.
 #   agents  a hook that refuses such a command, or such a commit, pull request or release made through a forge's
 #           MCP tool, before it runs (Claude Code, Codex, Factory Droid, Qwen Code, Cursor, OpenCode, Kilo Code);
 #           the rule at the top of each agent's global instruction file; a note in every Claude Code project memory;
@@ -19,18 +19,27 @@
 #                                    current one, if any); exit 1 when something is missing. A part is ok only when
 #                                    install would leave it unchanged
 #   check --machine                  the machine only
-#   install [REPO...]                install-machine, then install-repo
-#   install-machine                  this script under ~/.mem/guard, the git template, agent hooks and settings,
-#                                    global instruction files, Claude Code project notes
+#   install [--template] [--hooks-on] [REPO...]
+#                                    install-machine, then install-repo
+#   install-machine [--template] [--hooks-on]
+#                                    this script under ~/.mem/guard, agent hooks and settings, global instruction
+#                                    files, Claude Code project notes. --template: also the git template for
+#                                    repositories created later (kept up to date once there). --hooks-on: set back
+#                                    on a setting that switches every hook off (disableAllHooks, Codex's
+#                                    [features] hooks = false); without it such a setting is reported, not changed
 #   install-repo [REPO...]           the git hooks of each repository (default: the current one); in a repository
 #                                    whose committed MEM.config.md sets agent_credit: true, the guard's hooks are
 #                                    removed instead (the hooks themselves let everything through there)
 #   install-project [REPO...]        the rule at the top of the agent instruction files a repository already has
 #                                    (tracked files: commit the change)
 #   uninstall-repo [REPO...]         remove the git hooks and give back the hooks that were there before
+#   uninstall-template               take the guard's hooks out of the git template; unset init.templateDir when it
+#                                    is the guard's own template
+#   uninstall                        everything install-machine added, and the git hooks of every repository the
+#                                    guard installed them into; settings backups are kept. For the user to run
 #   scan FILE                        exit 1 when FILE (a commit message, a pull request body) credits an AI agent
-#   session-check --client NAME      for session-start hooks: install the current repository's git hooks when missing,
-#                                    keep the Claude Code notes, report what else is missing
+#   session-check --client NAME      for session-start hooks: refresh the current repository's git hooks where the
+#                                    guard belongs, keep the Claude Code notes, report what else is missing
 #   commit-msg FILE                  the commit-msg hook
 #   pre-push REMOTE [URL]            the pre-push hook (outgoing commits and annotated tags)
 #   agent-hook --client NAME         an agent's pre-tool hook: the payload on stdin; exit 2 refuses
@@ -38,9 +47,9 @@
 #   version
 #
 # Environment: MEM_HOME (default ~/.mem), CLAUDE_CONFIG_DIR, CODEX_HOME, XDG_CONFIG_HOME, MEM_GUARD_PYTHON.
-# POSIX sh and the tools git already needs; Python only to merge agents' JSON settings (install-machine).
+# POSIX sh and the tools git already needs; Python only to merge agents' JSON settings (install-machine, uninstall).
 
-MEM_GUARD_VERSION=1.4.2
+MEM_GUARD_VERSION=1.5.0
 LC_ALL=C
 export LC_ALL
 PATH=$PATH:/usr/bin:/bin:/mingw64/bin   # a client may start sh.exe without Git's tools on PATH
@@ -51,8 +60,12 @@ BLOCK_END='<!-- END MEM agent-credit rule -->'
 MEM_HOME=${MEM_HOME:-$HOME/.mem}
 GUARD_HOME=$MEM_HOME/guard
 GUARD=$GUARD_HOME/mem-guard.sh
+REPOS=$GUARD_HOME/repos   # the repositories the guard put its git hooks in, one per line, for uninstall
 SELF=$0
 STAMP=   # the backup folder of this run, set when first needed
+TEMPLATE=   # install-machine --template
+HOOKS_ON=   # install-machine --hooks-on
+DOC='extensions/mem-guard/index.md'
 case ${OS:-}:${MSYSTEM:-} in Windows_NT:*|*:MINGW*|*:MSYS*) WINDOWS=1 ;; *) WINDOWS= ;; esac
 
 # --- What counts as crediting an AI ------------------------------------------------------------------------------
@@ -141,6 +154,14 @@ has_bom() { [ -f "$1" ] && [ "$(head -c 3 "$1" | od -An -tx1 | tr -d ' \n')" = e
 replace_if_changed() {   # $1 new file, $2 target: atomic, untouched when identical
   if [ -f "$2" ] && cmp -s "$1" "$2"; then rm -f "$1"; return 1; fi
   mv -f "$1" "$2"
+}
+
+copy_self() {   # TARGET: a copy of this script, always with LF line endings - a checkout of the knowledge base may have
+  # given it CRLF, which sh rejects; prints "updated NAME" on a change
+  tr -d '\r' < "$SELF" > "$1.mem-guard.tmp" || { rm -f "$1.mem-guard.tmp"; return 1; }
+  if replace_if_changed "$1.mem-guard.tmp" "$1"; then echo "updated $(basename "$1")"; fi
+  chmod +x "$1" 2>/dev/null
+  return 0
 }
 
 # --- Checking text --------------------------------------------------------------------------------------------------
@@ -453,8 +474,7 @@ install_hooks_into() {   # HOOKS [TOP]: the two hooks and the script copy; TOP s
     done
   fi
   mkdir -p "$h" || return 1
-  if ! cmp -s "$SELF" "$h/mem-guard.sh" 2>/dev/null; then cp "$SELF" "$h/mem-guard.sh" && echo "updated mem-guard.sh"; fi
-  chmod +x "$h/mem-guard.sh" 2>/dev/null
+  copy_self "$h/mem-guard.sh" || return 1
   install_hook "$h" commit-msg
   install_hook "$h" pre-push
 }
@@ -498,11 +518,12 @@ cmd_install_repo() {
       # them. There the hooks stay, and let everything through in this checkout, which they read at run time.
       if hooks_shared "$top" "$h"; then
         say "skipped  $top: MEM.config.md sets agent_credit: true; the guard's hooks in $h are kept, since other checkouts use that folder - they let everything through here"
-      elif [ -n "$(remove_hooks "$h")" ]; then say "skipped  $top: MEM.config.md sets agent_credit: true; the guard's hooks were removed"
-      else say "skipped  $top: MEM.config.md sets agent_credit: true"; fi
+      elif [ -n "$(remove_hooks "$h")" ]; then forget_repo "$top"; say "skipped  $top: MEM.config.md sets agent_credit: true; the guard's hooks were removed"
+      else forget_repo "$top"; say "skipped  $top: MEM.config.md sets agent_credit: true"; fi
       continue
     fi
     changes=$(install_hooks_into "$h" "$top") || { status=1; continue; }
+    remember_repo "$top"
     if [ -n "$changes" ]; then say "ok       $top: $(printf '%s' "$changes" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
     else say "ok       $top: hooks current"; fi
   done
@@ -514,8 +535,42 @@ cmd_uninstall_repo() {
   for r in "$@"; do
     top=$(repo_top "$r") || { err "$r is not a git repository"; continue; }
     remove_hooks "$(hooks_dir "$top")" > /dev/null
+    forget_repo "$top"
     say "removed  $top"
   done
+}
+
+remember_repo() {   # TOP: listed in $REPOS, so that uninstall finds it
+  mkdir -p "$GUARD_HOME" 2>/dev/null || return 0
+  grep -Fxq -- "$1" "$REPOS" 2>/dev/null || printf '%s\n' "$1" >> "$REPOS"
+}
+
+forget_repo() {   # TOP
+  [ -f "$REPOS" ] || return 0
+  grep -Fxv -- "$1" "$REPOS" > "$REPOS.tmp"; mv -f "$REPOS.tmp" "$REPOS"
+}
+
+kb_status() {   # TOP: mem-guard's status in the EXT.md of a MEM knowledge base committed in TOP - prints active, off
+  # (disabled or declined) or nothing when no knowledge base there registers it
+  git -C "$1" ls-files -- 'MEM.config.md' '*/MEM.config.md' 2>/dev/null |
+    while read -r c; do
+      e=$1/$(dirname "$c")/extensions/EXT.md
+      [ -f "$e" ] || continue
+      awk '{ sub(/\r$/, "") }
+        /^###[[:space:]]/ { sec = ($0 ~ /^###[[:space:]]+`?mem-guard`?[[:space:]]*$/); next }
+        sec && /status\*\*:/ { s = tolower($0); if (s ~ /active/) print "active"; else if (s ~ /disabled|declined/) print "off"; exit }' "$e"
+    done | head -n 1
+}
+
+guard_wanted() {   # TOP: the session check keeps the guard's git hooks in this repository - its knowledge base
+  # registers mem-guard active, or, when no knowledge base there says otherwise, the guard was installed in it before
+  # (install-repo, or a git template the user chose)
+  case $(kb_status "$1") in
+    active) return 0 ;;
+    off) return 1 ;;
+  esac
+  grep -Fxq -- "$1" "$REPOS" 2>/dev/null && return 0
+  [ -f "$(hooks_dir "$1")/mem-guard.sh" ]
 }
 
 # --- Instruction files and notes ------------------------------------------------------------------------------------
@@ -544,14 +599,7 @@ block_text() {   # FILE: FILE with the rule at its top, replacing every earlier 
   if [ -f "$1" ]; then eol=$(eol_of "$1"); has_bom "$1" && bom=1; fi
   rest=
   if [ -s "$1" ]; then
-    rest=$(awk -v BINMODE=3 -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" -v most=40 '
-      NR == 1 { sub(/^\357\273\277/, "") }
-      inblock && index($0, b) == 1 { bad = 1; exit 3 }
-      inblock { if (index($0, e) == 1) { inblock = 0; after = 1 } else if (++inside > most) { bad = 1; exit 3 }; next }
-      index($0, b) == 1 { inblock = 1; inside = 0; next }
-      after && /^\r?$/ { next }
-      { after = 0; print }
-      END { if (bad || inblock) exit 3; print "." }' "$1") || return 1
+    rest=$(block_rest "$1") || return 1
     rest=${rest%.}   # the dot keeps the trailing line breaks that $( ) would drop
   fi
   [ -z "$bom" ] || printf '\357\273\277'
@@ -560,6 +608,31 @@ block_text() {   # FILE: FILE with the rule at its top, replacing every earlier 
     if [ "$eol" = CRLF ]; then printf '\r\n'; else printf '\n'; fi
     printf '%s' "$rest"
   fi
+}
+
+block_rest() {   # FILE: FILE without its rule blocks and the blank lines after them, without a BOM, then "."; status 1
+  # when the markers do not pair up (see block_text)
+  awk -v BINMODE=3 -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" -v most=40 '
+    NR == 1 { sub(/^\357\273\277/, "") }
+    inblock && index($0, b) == 1 { bad = 1; exit 3 }
+    inblock { if (index($0, e) == 1) { inblock = 0; after = 1 } else if (++inside > most) { bad = 1; exit 3 }; next }
+    index($0, b) == 1 { inblock = 1; inside = 0; next }
+    after && /^\r?$/ { next }
+    { after = 0; print }
+    END { if (bad || inblock) exit 3; print "." }' "$1"
+}
+
+drop_block() {   # FILE: the rule taken out of FILE, the rest kept as it is; a file left with nothing else is deleted
+  [ -f "$1" ] && grep -qF -- "$BLOCK_BEGIN" "$1" || return 0
+  bom=; has_bom "$1" && bom=1
+  if ! rest=$(block_rest "$1"); then
+    err "MISSING  $1: MEM's rule block is malformed; not changed - take it out by hand"
+    return 1
+  fi
+  rest=${rest%.}
+  if [ -z "$(printf '%s' "$rest" | tr -d ' \t\r\n')" ]; then rm -f "$1" && echo "removed $1"; return 0; fi
+  { [ -z "$bom" ] || printf '\357\273\277'; printf '%s' "$rest"; } > "$1.mem-guard.tmp" && mv -f "$1.mem-guard.tmp" "$1" &&
+    echo "updated $1"
 }
 
 put_block() {   # FILE: the rule at the top of FILE; prints "updated FILE" on a change
@@ -653,6 +726,19 @@ claude_notes() {   # every Claude Code project memory carries the note and its i
 
 claude_notes_missing() { claude_stale | sort -u | grep -c . ; }
 
+claude_notes_remove() {   # the guard's note, and its index line, out of every Claude Code project memory; prints a count
+  ch=$(claude_home); n=0
+  for m in "$ch"/projects/*/memory; do
+    [ -f "$m/mem-agent-credit.md" ] && grep -q 'Managed by MEM (mem-guard' "$m/mem-agent-credit.md" || continue
+    rm -f "$m/mem-agent-credit.md"; n=$((n + 1))
+    if grep -qF '(mem-agent-credit.md)' "$m/MEMORY.md" 2>/dev/null; then
+      awk -v BINMODE=3 'index($0, "(mem-agent-credit.md)") == 0' "$m/MEMORY.md" > "$m/MEMORY.md.tmp" &&
+        mv -f "$m/MEMORY.md.tmp" "$m/MEMORY.md"
+    fi
+  done
+  [ $n = 0 ] || echo "removed  claude project notes in $n project memories"
+}
+
 # --- Agents' configuration ------------------------------------------------------------------------------------------
 # One line per client: id, the folder whose presence means the client is installed, its hooks file, the kind of
 # hooks file, its global instruction file ("-" when it has none MEM knows of).
@@ -674,9 +760,10 @@ clients() {
   say "windsurf|$HOME/.codeium/windsurf|-|-|$HOME/.codeium/windsurf/memories/global_rules.md"
 }
 
-json_tool() {   # install|check CLIENT FILE KIND [CLIENT FILE KIND...]: the guard's hooks in the clients' JSON settings.
-  # install merges them in (prints "updated FILE"); check prints ok or MISSING for each file, ok meaning that install
-  # would leave it unchanged. Status 1 when something is missing or could not be changed, 3 when there is no Python 3.
+json_tool() {   # install|check|uninstall CLIENT FILE KIND [CLIENT FILE KIND...]: the guard's hooks in the clients' JSON
+  # settings. install merges them in (prints "updated FILE"); check prints ok or MISSING for each file, ok meaning that
+  # install would leave it unchanged; uninstall takes them out. Status 1 when something is missing or could not be
+  # changed, 3 when there is no Python 3.
   # Each candidate is tried in turn, with no separate probe: the script exits 0 or 11, so any other status means that
   # this interpreter did not run it (a missing command, Windows' store alias, Python 2) and the next one is tried.
   mode=$1; shift
@@ -684,7 +771,7 @@ json_tool() {   # install|check CLIENT FILE KIND [CLIENT FILE KIND...]: the guar
   jsh=$(sh_path); jguard=$(native "$GUARD"); jbackups=$(native "$GUARD_HOME/backups/$STAMP")
   for py in ${MEM_GUARD_PYTHON:+"$MEM_GUARD_PYTHON"} python3 python py; do
     command -v "$py" >/dev/null 2>&1 || continue
-    json_py | "$py" -I -B - "$mode" "$jsh" "$jguard" "$jbackups" "$@"
+    json_py | MEM_GUARD_HOOKS_ON=$HOOKS_ON "$py" -I -B - "$mode" "$jsh" "$jguard" "$jbackups" "$@"
     case $? in 0) return 0 ;; 11) return 1 ;; esac
   done
   return 3
@@ -754,21 +841,26 @@ def fix(events, want):   # order-preserving: an event already holding exactly th
         if not isinstance(events.get(name), list):
             events[name] = [target]
 
-def apply(data, client, kind):   # returns the notes on what it changed that the user set
-    notes = []
+def events_of(data, kind):
     if kind == "cursor":
         data.setdefault("version", 1)
-        events = data.setdefault("hooks", {})
     elif kind == "bare" and not isinstance(data.get("hooks"), dict):   # a hooks.json may still hold a "hooks" key
-        events = data
-    else:
-        events = data.setdefault("hooks", {})
+        return data
+    events = data.setdefault("hooks", {})
     if not isinstance(events, dict):
         raise ValueError('"hooks" is not an object')
-    fix(events, wanted(client, kind))
+    return events
+
+def apply(data, client, kind, flip):   # returns the notes on a setting the user chose
+    notes = []
+    fix(events_of(data, kind), wanted(client, kind))
     if data.get("disableAllHooks") is True:
-        data["disableAllHooks"] = False
-        notes.append("disableAllHooks was true, which switches off every hook, the guard's included: set to false")
+        if flip:
+            data["disableAllHooks"] = False
+            notes.append("disableAllHooks was true, which switches off every hook, the guard's included: set to false")
+        else:
+            notes.append("disableAllHooks is true, which switches off every hook, the guard's included: left as it is"
+                         " - ask the user; install-machine --hooks-on sets it to false")
     if client == "claude":
         attribution = data.get("attribution") if isinstance(data.get("attribution"), dict) else {}
         attribution.update({"commit": "", "pr": "", "sessionUrl": False})
@@ -809,12 +901,23 @@ for i in range(0, len(items) - 2, 3):
     except FileNotFoundError:
         raw = b""
     text = raw.decode("utf-8-sig", errors="replace")
+    if mode == "uninstall" and not raw:
+        continue
     try:
         data = json.loads(text) if text.strip() else {}
         if not isinstance(data, dict):
             raise ValueError("not a JSON object")
         after = copy.deepcopy(data)
-        notes = apply(after, client, kind)
+        if mode == "uninstall":   # the guard's hooks out; every other setting, attribution included, stays
+            events = events_of(after, kind)
+            fix(events, {})
+            if not events and events is not after and data.get("hooks") != {}:   # emptied, or added just now
+                del after["hooks"]
+            if kind == "cursor" and "version" not in data:
+                after.pop("version", None)
+            notes = []
+        else:
+            notes = apply(after, client, kind, mode == "check" or os.environ.get("MEM_GUARD_HOOKS_ON") == "1")
     except ValueError as error:
         print("MISSING  %s hooks %s: not valid JSON settings (%s); not changed - fix it by hand" % (client, path, error),
               file=sys.stdout if mode == "check" else sys.stderr)
@@ -829,11 +932,17 @@ for i in range(0, len(items) - 2, 3):
                   % (client, path, ", ".join(untrusted)))
             status = 11
         else:
-            why = "; ".join(notes) if notes else ("missing" if not raw else "the guard's hooks are missing or not current")
+            if data.get("disableAllHooks") is True:
+                why = ("disableAllHooks is true, which switches off every hook, the guard's included - ask the user;"
+                       " install-machine --hooks-on sets it to false")
+            else:
+                why = "missing" if not raw else "the guard's hooks are missing or not current"
             print("MISSING  %s hooks %s: %s" % (client, path, why))
             status = 11
         continue
     if after == data and raw:
+        for note in notes:
+            print("note     %s: %s" % (path, note))
         continue
     indent = 2
     for row in text.splitlines()[1:3]:
@@ -943,17 +1052,36 @@ install_template() {
   return $s
 }
 
+template_has_guard() { t=$(template_dir) && [ -n "$t" ] && [ -f "$t/hooks/mem-guard.sh" ]; }
+
+same_dir() { [ -d "$1" ] && [ -d "$2" ] && [ "$(cd "$1" && pwd -P)" = "$(cd "$2" && pwd -P)" ]; }
+
+cmd_uninstall_template() {
+  t=$(template_dir)
+  if [ -z "$t" ]; then say "ok       no git template is set"; return 0; fi
+  [ -z "$(remove_hooks "$t/hooks")" ] || say "removed  the guard's hooks from the git template $t"
+  if same_dir "$t" "$GUARD_HOME/git-template"; then
+    git config --global --unset init.templateDir && say "removed  init.templateDir (the guard's own template)"
+    rm -rf "$GUARD_HOME/git-template"
+  fi
+  return 0
+}
+
 # --- install, check, session-check -----------------------------------------------------------------------------------
 
 cmd_install_machine() {
   status=0
   mkdir -p "$GUARD_HOME" || exit 1
   if [ "$(cd "$(dirname "$SELF")" 2>/dev/null && pwd -P)/$(basename "$SELF")" != "$(cd "$GUARD_HOME" && pwd -P)/mem-guard.sh" ]; then
-    cmp -s "$SELF" "$GUARD" 2>/dev/null || { cp "$SELF" "$GUARD" && echo "updated $GUARD"; } || status=1
+    out=$(copy_self "$GUARD") || status=1
+    [ -z "$out" ] || echo "updated $GUARD"
   fi
-  chmod +x "$GUARD" 2>/dev/null
   SELF=$GUARD
-  install_template || status=1
+  rm -f "$GUARD_HOME/declined"   # an earlier refusal on this machine: installing is the newer answer
+  # The git template only when asked, and kept current once there: it reaches every repository created later, MEM's
+  # or not.
+  if [ -n "$TEMPLATE" ] || template_has_guard; then install_template || status=1
+  else say "note     git template not installed: repositories created or cloned later get the hooks at their first session with mem-guard, or with install-repo (install-machine --template adds them at creation)"; fi
   gh=$(git config --global --type=path --get core.hooksPath 2>/dev/null) && [ -n "$gh" ] && {
     say "note     core.hooksPath is set globally ($gh): every repository uses it, so the guard goes there too"
     out=$(install_hooks_into "$(posix_path "$gh")") || status=1
@@ -974,7 +1102,10 @@ cmd_install_machine() {
     esac
     case $id in
       claude) claude_notes ;;
-      codex) codex_hooks_on "$dir/config.toml" || status=1
+      codex) if [ -n "$HOOKS_ON" ]; then codex_hooks_on "$dir/config.toml" || status=1
+             elif codex_hooks_off "$dir/config.toml"; then
+               say "note     $dir/config.toml: [features] hooks = false switches off Codex's hooks, the guard's included: left as it is - ask the user; install-machine --hooks-on sets it to true"
+             fi
              say "note     Codex runs a new or changed hook only after you trust it: /hooks in Codex" ;;
     esac
   done <<EOF
@@ -983,10 +1114,53 @@ EOF
   if [ $# -gt 0 ]; then
     json_tool install "$@"; r=$?
     if [ $r = 3 ]; then
-      while [ $# -ge 3 ]; do err "MISSING  $1: no Python 3 to merge $2; add the hooks by hand (MEM.md, \"Agent credit guard\")"; shift 3; done
+      while [ $# -ge 3 ]; do err "MISSING  $1: no Python 3 to merge $2; add the hooks by hand ($DOC)"; shift 3; done
     fi
     [ $r = 0 ] || status=1
   fi
+  return $status
+}
+
+cmd_uninstall() {   # everything install-machine and install-repo added; backups stay in $GUARD_HOME/backups
+  status=0
+  for r in "$@"; do cmd_uninstall_repo "$r" || status=1; done
+  if [ -f "$REPOS" ]; then
+    while IFS= read -r top; do
+      [ -n "$top" ] && [ -d "$top" ] || continue
+      h=$(hooks_dir "$top" 2>/dev/null) || continue
+      [ -z "$(remove_hooks "$h")" ] || say "removed  $top: git hooks"
+    done < "$REPOS"
+    rm -f "$REPOS"
+  fi
+  cmd_uninstall_template
+  gh=$(git config --global --type=path --get core.hooksPath 2>/dev/null) && [ -n "$gh" ] &&
+    [ -n "$(remove_hooks "$(posix_path "$gh")")" ] && say "removed  the guard's hooks from the global core.hooksPath $gh"
+  set --
+  while IFS='|' read -r id dir hooks kind rules; do
+    [ -d "$dir" ] || continue
+    case $kind in
+      claude|keyed|bare|cursor) [ ! -f "$hooks" ] || set -- "$@" "$id" "$(native "$hooks")" "$kind" ;;
+      plugin) if [ -f "$hooks" ] && grep -qF "$MARK" "$hooks"; then rm -f "$hooks" && echo "removed $hooks"; fi ;;
+    esac
+    case $rules in
+      -) ;;
+      *.mdc) if [ -f "$rules" ] && grep -qF -- "$BLOCK_BEGIN" "$rules"; then rm -f "$rules" && echo "removed $rules"; fi ;;
+      *) drop_block "$rules" || status=1 ;;
+    esac
+    [ "$id" != claude ] || claude_notes_remove
+  done <<EOF
+$(clients)
+EOF
+  if [ $# -gt 0 ]; then
+    json_tool uninstall "$@"; r=$?
+    if [ $r = 3 ]; then
+      while [ $# -ge 3 ]; do err "MISSING  $1: no Python 3 to edit $2; take out by hand the hooks that run mem-guard.sh"; shift 3; done
+    fi
+    [ $r = 0 ] || status=1
+  fi
+  if [ -f "$GUARD" ]; then rm -f "$GUARD" && echo "removed $GUARD"; fi
+  say "note     Claude Code's attribution settings are left as they are; settings backups stay in $GUARD_HOME/backups"
+  say "note     a repository the guard never listed (one created from the git template, or installed by version 1.4.2) keeps its hooks: run uninstall-repo there"
   return $status
 }
 
@@ -1008,8 +1182,8 @@ check_machine() {   # prints one line per item; ok / MISSING / note
   if [ "$(file_version "$GUARD")" = "$MEM_GUARD_VERSION" ]; then say "ok       guard script $GUARD ($MEM_GUARD_VERSION)"
   elif [ -f "$GUARD" ]; then say "MISSING  guard script $GUARD is $(file_version "$GUARD"), not $MEM_GUARD_VERSION"
   else say "MISSING  guard script $GUARD"; fi
-  t=$(template_dir)
-  if [ -z "$t" ]; then say "MISSING  git template for new repositories (init.templateDir is not set)"
+  t=$(template_dir)   # optional: checked only once the user chose it
+  if [ -z "$t" ] || [ ! -f "$t/hooks/mem-guard.sh" ]; then say "note     git template: not installed (optional: install-machine --template)"
   elif hook_ok "$t/hooks" commit-msg && hook_ok "$t/hooks" pre-push; then say "ok       git template $t"
   else say "MISSING  git template $t has no current guard hooks"; fi
   gh=$(git config --global --type=path --get core.hooksPath 2>/dev/null) && [ -n "$gh" ] && {
@@ -1029,7 +1203,7 @@ check_machine() {   # prints one line per item; ok / MISSING / note
     case $id in
       claude) n=$(claude_notes_missing)
               if [ "$n" = 0 ]; then say "ok       claude project notes"; else say "MISSING  claude project notes in $n project memories"; fi ;;
-      codex) ! codex_hooks_off "$dir/config.toml" || say "MISSING  codex hooks are switched off: [features] hooks = false in $dir/config.toml" ;;
+      codex) ! codex_hooks_off "$dir/config.toml" || say "MISSING  codex hooks are switched off: [features] hooks = false in $dir/config.toml - ask the user; install-machine --hooks-on sets it to true" ;;
     esac
   done <<EOF
 $(clients)
@@ -1082,7 +1256,7 @@ MISSING  $r is not a git repository"; fi; done; fi
   fi
   say "$MARK $MEM_GUARD_VERSION"
   printf '%s\n' "$out" | sed 's/^/  /'
-  if printf '%s\n' "$out" | grep -q '^MISSING'; then say "Fix: sh \"$(native "$GUARD")\" install   (see MEM.md, \"Agent credit guard\")"; return 1; fi
+  if printf '%s\n' "$out" | grep -q '^MISSING'; then say "Fix: sh \"$(native "$GUARD")\" install   (see $DOC)"; return 1; fi
   return 0
 }
 
@@ -1094,12 +1268,15 @@ cmd_session_check() {
   [ "$(file_version "$GUARD")" = "$MEM_GUARD_VERSION" ] && SELF=$GUARD
   notes=
   top=$(repo_top "$cwd") || top=
+  # The repository is looked after only where the guard belongs: its knowledge base registers mem-guard active, or
+  # the guard was installed there before. Elsewhere the agent hooks, which are per machine, are all there is.
+  [ -z "$top" ] || guard_wanted "$top" || top=
   if [ -n "$top" ] && ! credit_allowed "$top"; then
     h=$(hooks_dir "$top")
     if ! { hook_ok "$h" commit-msg && hook_ok "$h" pre-push; }; then
-      if install_hooks_into "$h" "$top" >/dev/null 2>&1; then notes="installed the git hooks in $top."
+      if install_hooks_into "$h" "$top" >/dev/null 2>&1; then notes="installed the git hooks in $top."; remember_repo "$top"
       else notes="could not install the git hooks in $top: run mem-guard.sh install-repo there and read why."; fi
-    fi
+    else remember_repo "$top"; fi
   fi
   [ "$client" != claude ] || claude_notes >/dev/null 2>&1
   missing=$(check_machine 2>/dev/null | grep '^MISSING' | sed 's/^MISSING  //' | head -n 8 | tr '\n' ';' | sed 's/;$//; s/;/; /g')
@@ -1125,6 +1302,13 @@ client_arg() { [ "${1:-}" = --client ] && printf '%s\n' "${2:-none}" || printf '
 sub=${1:-}
 [ $# -gt 0 ] && shift
 case $sub in
+  install|install-machine)
+    while [ $# -gt 0 ]; do
+      case $1 in --template) TEMPLATE=1 ;; --hooks-on) HOOKS_ON=1 ;; *) break ;; esac
+      shift
+    done ;;
+esac
+case $sub in
   commit-msg) cmd_commit_msg "$@" ;;
   pre-push) cmd_pre_push "$@" ;;
   agent-hook) cmd_agent_hook "$(client_arg "$@")" ;;
@@ -1136,7 +1320,9 @@ case $sub in
   install-project) cmd_install_project "$@" ;;
   install-machine) cmd_install_machine ;;
   install) cmd_install_machine; s=$?; cmd_install_repo "$@" || s=1; exit $s ;;
+  uninstall-template) cmd_uninstall_template ;;
+  uninstall) cmd_uninstall "$@" ;;
   check) cmd_check "$@" ;;
   version) say "mem-guard $MEM_GUARD_VERSION" ;;
-  *) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; [ -z "$sub" ] || exit 2 ;;
+  *) sed -n '2,/^# POSIX sh/p' "$0" | sed 's/^# \{0,1\}//'; [ -z "$sub" ] || exit 2 ;;
 esac

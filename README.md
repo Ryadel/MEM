@@ -247,7 +247,6 @@ These are available without installing anything:
 | `MEM INIT` | Run first-time initialization |
 | `MEM UPDATE` | Update `MEM.md` from `mem_update_url` and apply upgrade notes |
 | `MEM LINT` | Review the knowledge base |
-| `MEM GUARD` | Check the agent-credit guard on this machine and in the project's repositories; offer to install what is missing |
 | `MEM FORCE` | Re-anchor the session and report which MEM files were read and written |
 
 `MEM FORCE` is a modifier: it applies to the whole request regardless of where it appears, and can be combined with another command.
@@ -326,6 +325,16 @@ There is one ledger per user, for every project: a hook at the end of each agent
 
 `mem-optimize` acts on what `mem-stats` measures, through the client's hooks (Claude Code and Codex; also Factory Droid, Qwen Code, OpenCode and Kilo Code — only clients where it can both advise the agent and stop a prompt with a message to you). It stays silent until a session grows large, then has the agent propose a guided restart at a natural breakpoint: the agent updates the knowledge base, writes a short handoff note, and the fresh session after `/clear` starts from it (a new conversation opened right away in the same project does too). Every `/clear` (on OpenCode and Kilo, `/new`) also carries the last exchanges of that chat into the fresh one, so that clearing an expensive context does not lose the thread. After a pause longer than the prompt cache lasts, it stops the first prompt once — sending it would rewrite the whole context into the cache — and offers to carry the message into a fresh session instead; on Claude Code, a pause its own idle compaction will summarize is left to it. After the client compacts a conversation, it points the agent back to the knowledge base, since the summary keeps the work in progress but loses the pages read before. `MEM OPTIMIZE PAGES` lists the knowledge base pages that weigh most on your sessions, with a maintenance suggestion for each, and changes nothing. A setup wizard (`MEM OPTIMIZE SETUP`) asks which of these you want, for which clients and projects, shows every file it would change, and writes only after you confirm; `MEM OPTIMIZE RESET` removes what it added.
 
+### No AI credit in commits with `mem-guard`
+
+`mem-guard` enforces the "Agent credit" rule instead of only stating it: git hooks, agent hooks and instruction blocks refuse a line crediting an AI agent, model or tool, whichever agent writes it — see [Agent credit](#agent-credit).
+
+| Command | Purpose |
+|---|---|
+| `MEM GUARD` / `MEM GUARD CHECK` | Check the guard on this machine and in the project's repositories |
+| `MEM GUARD INSTALL` | Install it, after one confirmation naming what changes |
+| `MEM GUARD REMOVE` | Explain what `uninstall` takes out, and give you the command to run |
+
 ## Configuration
 
 Project-specific configuration lives in `MEM.config.md`.
@@ -347,7 +356,6 @@ mem_remote_fail_policy: "stop"
 mem_update_url: "https://raw.githubusercontent.com/Ryadel/MEM/main/src/MEM.md"
 mem_upgrade_url: "https://raw.githubusercontent.com/Ryadel/MEM/main/MEM.upgrade.md"
 mem_manifest_url: "https://raw.githubusercontent.com/Ryadel/MEM/main/src/extensions/manifest.md"
-mem_guard_url: "https://raw.githubusercontent.com/Ryadel/MEM/main/src/guard/mem-guard.sh"
 mem_auto_update: true
 
 primary_stack: "auto-detect"
@@ -613,15 +621,15 @@ Coding assistants often sign their work: a `Co-authored-by:` trailer naming the 
 
 It is a setting rather than a fixed rule because some organisations require the opposite: if your policy is to disclose AI assistance, set `agent_credit: true` and document the form you want. Trailers for people are untouched, and existing history is never rewritten.
 
-### The guard
+### The guard: `mem-guard`
 
-A rule in a document did not stop agents from typing the trailer by hand, even with attribution switched off in their own settings. So since 1.4.2 MEM enforces it. One shell script, `mem-guard.sh`, published beside `MEM.md` and installed once per user account in `~/.mem/guard/`, sets up several layers, so that no single agent's goodwill is needed:
+A rule in a document did not stop agents from typing the trailer by hand, even with attribution switched off in their own settings. The `mem-guard` extension enforces it. It is optional, because it changes files outside your project: the catalogue offers it, and nothing is installed until you choose it, on each machine. One shell script, `mem-guard.sh`, installed once per user account in `~/.mem/guard/`, sets up several layers, so that no single agent's goodwill is needed:
 
-- **Git hooks** in every repository you work in with MEM: `commit-msg` refuses a message that credits an AI agent, model or tool, and `pre-push` refuses outgoing commits and annotated tags that do. They work whichever agent, editor or tool makes the commit. A hook your repository already has (Husky, Lefthook, pre-commit…) keeps running, and MEM never sets a global `core.hooksPath`, which would silence your repositories' own hooks. A git template makes repositories you create or clone later get the hooks too.
-- **Agent hooks** in Claude Code, Codex, Factory Droid, Qwen Code, Cursor, OpenCode and Kilo Code: the command is refused before it runs, and so are `--no-verify` and any attempt to change or remove the hooks. A pull request, merge or commit made through a GitHub, GitLab or git connector (an MCP tool) is refused the same way when its title, body or message credits an AI. At the start of every session a check installs the hooks in the current repository when they are missing and reports anything else missing.
+- **Git hooks** in the project's repositories: `commit-msg` refuses a message that credits an AI agent, model or tool, and `pre-push` refuses outgoing commits and annotated tags that do. They work whichever agent, editor or tool makes the commit. A hook your repository already has (Husky, Lefthook, pre-commit…) keeps running, and the guard never sets a global `core.hooksPath`, which would silence your repositories' own hooks. If you want, a git template gives repositories you create or clone later the hooks too; it is offered, never assumed, since it reaches every new repository.
+- **Agent hooks** in Claude Code, Codex, Factory Droid, Qwen Code, Cursor, OpenCode and Kilo Code: the command is refused before it runs, and so are `--no-verify` and any attempt to change or remove the hooks. A pull request, merge or commit made through a GitHub, GitLab or git connector (an MCP tool) is refused the same way when its title, body or message credits an AI. At the start of every session a check keeps the current repository's hooks in place where the guard belongs, and reports anything else missing.
 - **Instructions**: the rule at the top of each agent's global instruction file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, …) and of the instruction files your project already has, a note in every Claude Code project memory, and Claude Code's own attribution settings switched off.
 
-The installation asks once, says which files it changes, backs up every settings file before merging into it, and changes nothing that is already in place. `MEM GUARD` checks everything and offers to fix what is missing; updating MEM updates the guard. The git hooks only refuse trailers that name an AI, so a colleague's co-author line still goes through — when you add it yourself, since agents add no co-author lines at all. Projects with `agent_credit: true`, committed, get no git hooks. You can always bypass a hook yourself with `--no-verify`: the guard binds agents, not you.
+The installation asks once, says which files it changes, backs up every settings file before merging into it, and changes nothing that is already in place. If you have switched every hook off in an agent (`disableAllHooks`, Codex's `hooks = false`), it asks before switching them back on. `MEM GUARD` checks everything and offers to fix what is missing. The git hooks only refuse trailers that name an AI, so a colleague's co-author line still goes through — when you add it yourself, since agents add no co-author lines at all. Projects with `agent_credit: true`, committed, get no git hooks. You can always bypass a hook yourself with `--no-verify`: the guard binds agents, not you. And `mem-guard.sh uninstall`, which you run yourself, takes it all out again.
 
 One thing does not depend on the setting: the agent commits and pushes as you. It uses the name and email git is configured with and the credentials already set up for the remote, and never passes an `--author`, overrides `user.name` or `user.email`, or brings its own token. Disclosure, where you want it, is a line in the message, not a different author; only an explicit instruction from you, such as a dedicated bot account, changes that.
 

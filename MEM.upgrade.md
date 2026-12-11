@@ -139,7 +139,98 @@ hops for a later session. Apply a prose hop **against the installed versions**:
    versions, and its recorded results are skipped.
 5. **Report** — the daily log line defined in `MEM.md`.
 
+## 1.4.2 -> 1.5.0
+
+### Summary
+
+"The guard becomes an extension". The agent-credit guard that core 1.4.2 installed on every machine and in every
+repository is now the optional extension `mem-guard`: nothing is installed unless the user chooses it, the git
+template is offered instead of assumed, a setting that switches every hook off is set back on only when the user
+agrees, the session check looks after a repository only where the guard belongs, and `uninstall` takes it all out. The
+rule itself stays in the core: `MEM.md`, "Agent credit". See `extensions/mem-guard/index.md`.
+
+### Required actions
+
+- Replace `MEM.md` with version 1.5.0, then run the steps below as described in "Running an upgrade".
+- Under core 1.5.0 or later, the steps of `1.4.1 -> 1.4.2` that have not run are `not-applicable`: the steps below
+  take their place.
+
+### Configuration changes
+
+- Removed `mem_guard_url`: mem-guard's files come from the manifest, like every extension's.
+- Removed the core command `MEM GUARD`: it is mem-guard's command now, with the subcommands `CHECK`, `INSTALL`,
+  `REMOVE`.
+
+### Steps
+
+#### core/1.5.0/guard-config — Remove `mem_guard_url`
+
+- **scope**: project
+- **applies if**: `MEM.config.md` sets `mem_guard_url`
+- **done when**: it does not
+- **asks**: no
+- **action**: remove the line.
+- **verify**: the key is absent.
+
+#### core/1.5.0/guard-extension — Keep or drop the guard, now an extension
+
+- **scope**: project
+- **applies if**: `EXT.md` does not register `mem-guard` under any status, and the guard was in use: a ledger records a
+  `core/1.4.2/guard-*` step `done`, `~/.mem/guard/mem-guard.sh` exists, or a repository of the project has the
+  guard's hooks. Otherwise the catalogue offer proposes mem-guard like any extension new to the manifest
+- **done when**: `EXT.md` registers `mem-guard`, `active` or `declined`
+- **asks**: yes
+- **action**: say that the guard core 1.4.2 installed is now the optional extension `mem-guard`, and that nothing of it
+  changes until the user chooses:
+  - **keep** — install mem-guard from the manifest, with the confirmation "Installing an extension from the manifest"
+    requires, naming `runner/mem-guard.sh` as executable; it needs `extensions_allow_executable_content: true`, so when
+    that is false explain it and ask to enable it, and on a refusal treat the answer as drop. Register it `active`.
+  - **drop** — register it `declined`. The agent hooks refuse an agent's `uninstall`, so give the user the commands
+    to run, from `extensions/mem-guard/index.md`, "Removing": `uninstall-repo` in each repository of the project, and
+    `uninstall` for the machine — the agent hooks serve every project on it, so only when no other project there
+    keeps the guard. Core 1.4.2 kept no list of the repositories it set up, so `uninstall` alone leaves their hooks.
+- **verify**: `EXT.md` registers `mem-guard`; when `active`, `extensions/mem-guard/index.md` reports 1.5.0.
+
+#### core/1.5.0/guard-machine — Bring this machine's guard to the extension
+
+- **scope**: host
+- **applies if**: mem-guard is `active` in this project and `~/.mem/guard/mem-guard.sh` exists with a version other
+  than the extension's
+- **done when**: `sh ~/.mem/guard/mem-guard.sh version` prints the version of `extensions/mem-guard/index.md`
+- **after**: core/1.5.0/guard-extension
+- **asks**: yes
+- **action**: from `KB_ROOT`, run `sh extensions/mem-guard/runner/mem-guard.sh install`, with no option: a git
+  template that 1.4.2 set up stays, kept current, and no setting is switched back on. The hook commands keep their
+  path, so Codex keeps trusting them. Say that the template is optional from now on, and that the user removes it with
+  `uninstall-template` if they do not want it.
+- **verify**: `sh ~/.mem/guard/mem-guard.sh check --machine` reports nothing missing beyond a setting the user left
+  switched off and the Codex trust that only the user gives.
+
+#### core/1.5.0/guard-repositories — Refresh the git hooks in this checkout
+
+- **scope**: checkout
+- **applies if**: mem-guard is `active` in this project, and no committed `MEM.config.md` of the repository sets
+  `agent_credit: true`
+- **done when**: `sh ~/.mem/guard/mem-guard.sh check <repository>...` reports `ok` for the git hooks of each repository
+- **after**: core/1.5.0/guard-machine
+- **asks**: no
+- **blocked if**: a repository's hooks folder is versioned in its working tree (local `core.hooksPath`): adding the
+  guard there changes the project for everyone, so the user decides
+- **action**: run `sh ~/.mem/guard/mem-guard.sh install-repo` on the repository containing `KB_ROOT` and on every other
+  repository of the project, so that `uninstall` will find them.
+- **verify**: the check reports `ok` for each repository.
+
+### Verification
+
+- `MEM.md` reports 1.5.0, and `MEM.config.md` does not set `mem_guard_url`.
+- `EXT.md` registers `mem-guard`, `active` or `declined`.
+- With mem-guard `active`: `sh ~/.mem/guard/mem-guard.sh check` exits 0, or lists only what the user declined or what
+  is blocked.
+
 ## 1.4.1 -> 1.4.2
+
+> Superseded by `1.4.2 -> 1.5.0` for a knowledge base that has not run these steps: under core 1.5.0 or later they
+> are `not-applicable`, and the guard is the extension `mem-guard`.
 
 ### Summary
 
