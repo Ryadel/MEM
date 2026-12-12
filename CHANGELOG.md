@@ -4,6 +4,39 @@ All notable MEM changes are documented in this file.
 
 MEM uses `MAJOR.MINOR.BUILD` versioning. Version-to-version migration steps are documented in [MEM.upgrade.md](MEM.upgrade.md).
 
+## 1.5.1 - 2026-12-12
+
+mem-guard 1.5.1: fixes from a review of 1.5.0.
+
+### Fixed
+
+- **`uninstall-repo` in a linked worktree**: the worktrees share one hooks folder, so the guard left all of them while
+  `~/.mem/guard/repos` still listed the others. It now names the worktrees that lose the guard and forgets them all.
+- **`uninstall` with a settings file it cannot change**: it deleted the script while hooks that run it were left. The
+  script now goes last, only when everything else came out; otherwise `uninstall` reports what is left, exits 1 and
+  keeps it.
+- **A git hook that cannot be taken out**: `uninstall-repo` reported success, deleted the script copy the hook still
+  runs and forgot the repository, so every commit there failed. Now it reports the repository, exits 1, and keeps the
+  copy and the list entry until a later run succeeds; `uninstall` keeps such repositories listed, and
+  `uninstall-template` leaves `init.templateDir` set while the template still holds the hooks.
+- **Giving back the user's own hook** (`<hook>.mem-chained`): the guard's hook was deleted first, so a failed rename
+  left the user's hook in its backup, where git does not run it, and the next run reported success. Now the user's hook
+  replaces the guard's in one rename, which leaves both in place when it fails, and a backup left without a hook by an
+  earlier run is given back.
+- **A settings file that cannot be read or written** is reported as such (`could not write it`), and the other files
+  are still handled; it was taken for a missing Python 3.
+- **A global `core.hooksPath`**, set by the user or a hook manager, serves every repository: the guard goes there only
+  with `--template`, as for the git template, and is kept current once there; `install-repo` reports such a repository
+  as missing instead of reaching every other. `uninstall-repo` leaves that folder alone; `uninstall-template` takes the
+  guard out of it.
+- **A copy with `CRLF` line endings** runs under any `sh` (Ubuntu's `dash` rejected it before it could copy itself),
+  through a temporary `LF` copy of itself.
+- **Upgrade `1.4.2 -> 1.5.0`**: `guard-machine` also applies on a machine without the guard (it was `not-applicable`
+  there, and `guard-repositories` waited on it for ever); dropping the guard gives commands that run the new script
+  from a temporary download, since the script core 1.4.2 left on the machine has no `uninstall`.
+- **Upgrade steps `guard-machine`** are done only when `check --machine` agrees with the version: `install` copies the
+  script first, so a failed install left the new version in place, and the step was skipped with the hooks missing.
+
 ## 1.5.0 - 2026-12-11
 
 "The guard becomes an extension".

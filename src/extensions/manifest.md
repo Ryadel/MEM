@@ -240,7 +240,7 @@ in `~/.mem/mem-optimize/`.
 
 ### mem-guard
 
-- **version**: 1.5.0
+- **version**: 1.5.1
 - **provides**: `GUARD` (subcommands `CHECK`, `INSTALL`, `REMOVE`), and enforcement of `agent_credit: false`
 - **precedence**: base
 - **external actions**: yes - the agents' settings and global instruction files, Claude Code's project memories,

@@ -331,6 +331,38 @@ expect 1 "r14 main still refuses" sh -c 'echo c >> a && git commit -qam "x
 
 Co-Authored-By: Claude <x@y>"'
 cd "$S"
+# uninstall-repo in a linked worktree: the shared hooks go for every checkout, and the list forgets them all
+git init -q "$S/r20" && git -C "$S/r20" commit -q --allow-empty -m init && git -C "$S/r20" worktree add -q -b wt "$S/r20-wt" 2>/dev/null
+sh "$G" install-repo "$S/r20" "$S/r20-wt" >/dev/null
+out=$(sh "$G" uninstall-repo "$S/r20-wt")
+case $out in *"lose the guard too"*r20*) ok ;; *) ko "r20 worktrees named: $out" ;; esac
+[ ! -f "$S/r20/.git/hooks/mem-guard.sh" ] && ! grep -q "r20" "$MEM_HOME/guard/repos" && ok || ko "r20 hooks gone and no checkout listed"
+sh "$G" check "$S/r20" | grep -q 'MISSING .*r20: git hooks' && ok || ko "r20 main checkout reported missing"
+# a hook that cannot be taken out: uninstall-repo fails, and keeps the script copy the hook runs and the list entry
+git init -q "$S/r22" && sh "$G" install-repo "$S/r22" >/dev/null
+mkdir -p "$S/shim"
+printf '#!/bin/sh\nfor a; do case $a in */commit-msg) echo "rm: refused" >&2; exit 1 ;; esac; done\nexec "%s" "$@"\n' "$(command -v rm)" > "$S/shim/rm"
+chmod +x "$S/shim/rm"
+if PATH="$S/shim:$PATH" sh "$G" uninstall-repo "$S/r22" > "$S/u22.out" 2>&1; then ko "r22 uninstall-repo reported success"; else ok; fi
+grep -q 'could not be taken out' "$S/u22.out" && ok || ko "r22 failure reported"
+[ -f "$S/r22/.git/hooks/commit-msg" ] && [ -f "$S/r22/.git/hooks/mem-guard.sh" ] && ok || ko "r22 script kept beside the hook"
+grep -Fxq "$(git -C "$S/r22" rev-parse --show-toplevel)" "$MEM_HOME/guard/repos" && ok || ko "r22 still listed"
+expect 0 "r22 commits still work" git -C "$S/r22" commit -q --allow-empty -m "Fix r22"
+sh "$G" uninstall-repo "$S/r22" >/dev/null && [ ! -f "$S/r22/.git/hooks/mem-guard.sh" ] && [ ! -f "$S/r22/.git/hooks/commit-msg" ] && ok || ko "r22 second run takes it out"
+# the user's own hook cannot be given back: the guard's hook stays in its place until it can, and a hook an earlier
+# run left in its backup is given back by the next one
+git init -q "$S/r23" && printf '#!/usr/bin/perl\nexit 0;\n' > "$S/r23/.git/hooks/commit-msg" && cp "$S/r23/.git/hooks/commit-msg" "$S/orig23"
+sh "$G" install-repo "$S/r23" >/dev/null
+printf '#!/bin/sh\nfor a; do case $a in *.mem-chained) echo "mv: refused" >&2; exit 1 ;; esac; done\nexec "%s" "$@"\n' "$(command -v mv)" > "$S/shim/mv"
+chmod +x "$S/shim/mv"
+if PATH="$S/shim:$PATH" sh "$G" uninstall-repo "$S/r23" >/dev/null 2>&1; then ko "r23 uninstall-repo reported success"; else ok; fi
+rm -f "$S/shim/mv"
+grep -q "MEM agent-credit guard" "$S/r23/.git/hooks/commit-msg" && [ -f "$S/r23/.git/hooks/commit-msg.mem-chained" ] &&
+  [ -f "$S/r23/.git/hooks/mem-guard.sh" ] && ok || ko "r23 guard's hook, backup and script kept"
+expect 0 "r23 commits still work" git -C "$S/r23" commit -q --allow-empty -m "Fix r23"
+rm -f "$S/r23/.git/hooks/commit-msg"   # the state an earlier version left: the guard's hook gone, the user's in its backup
+sh "$G" uninstall-repo "$S/r23" >/dev/null && cmp -s "$S/r23/.git/hooks/commit-msg" "$S/orig23" &&
+  [ ! -f "$S/r23/.git/hooks/commit-msg.mem-chained" ] && [ ! -f "$S/r23/.git/hooks/mem-guard.sh" ] && ok || ko "r23 retry gives the user's hook back"
 
 # Claude Code with every hook switched off, hooks removed with their names left elsewhere, settings not valid JSON
 export CLAUDE_CONFIG_DIR="$S/c2"; mkdir -p "$CLAUDE_CONFIG_DIR"
@@ -400,7 +432,40 @@ if [ "$(sh "$S/crlf-guard.sh" version 2>/dev/null | tr -d '\r')" = "$(sh "$G" ve
   [ -f "$S/r19/.git/hooks/mem-guard.sh" ] && [ "$(tr -cd '\r' < "$S/r19/.git/hooks/mem-guard.sh" | wc -c)" = 0 ] && ok || ko "r19 LF copy from a CRLF script"
 fi
 
+# a CRLF copy runs under any sh, and leaves no temporary copy behind
+mkdir -p "$S/tmp19"
+[ "$(TMPDIR="$S/tmp19" sh "$S/crlf-guard.sh" version 2>&1)" = "$(sh "$G" version)" ] && ok || ko "crlf copy runs"
+[ -z "$(ls -A "$S/tmp19")" ] && ok || ko "crlf copy leaves no temporary file"
+
+# a global core.hooksPath serves every repository: the guard goes there only with --template
+mkdir -p "$S/gh"; git config --global core.hooksPath "$S/gh"
+sh "$G" install-machine >/dev/null 2>&1
+[ ! -f "$S/gh/mem-guard.sh" ] && ok || ko "gh not without --template"
+sh "$G" check --machine | grep -q 'note .*global core.hooksPath' && ok || ko "gh reported as optional"
+git init -q "$S/r21"
+expect 1 "gh install-repo refused" sh "$G" install-repo "$S/r21"
+[ ! -f "$S/gh/mem-guard.sh" ] && ok || ko "gh untouched by install-repo"
+sh "$G" install-machine --template >/dev/null 2>&1
+[ -f "$S/gh/mem-guard.sh" ] && grep -q "MEM agent-credit guard" "$S/gh/commit-msg" && ok || ko "gh with --template"
+expect 0 "gh install-repo once chosen" sh "$G" install-repo "$S/r21"
+expect 1 "gh uninstall-repo refused" sh "$G" uninstall-repo "$S/r21"
+[ -f "$S/gh/mem-guard.sh" ] && ok || ko "gh kept by uninstall-repo"
+sh "$G" uninstall-template >/dev/null
+[ ! -f "$S/gh/mem-guard.sh" ] && [ ! -f "$S/gh/commit-msg" ] && ok || ko "gh cleaned by uninstall-template"
+git config --global --unset core.hooksPath
+sh "$G" install-machine --template >/dev/null 2>&1
+
 # --- F. uninstall ---
+# a setting that cannot be written: uninstall fails and keeps the script its hooks still run
+chmod a-w "$HOME/.codex/hooks.json" "$HOME/.codex"
+PATH="$S/shim:$PATH" sh "$G" uninstall > "$S/un0.out" 2>&1 && ko "uninstall with a read-only setting succeeded"
+chmod u+w "$HOME/.codex" "$HOME/.codex/hooks.json"
+# ... and hooks it could not take out (the shim refuses to delete commit-msg) stay listed, the template stays set
+grep -Fxq "$(git -C "$S/r1" rev-parse --show-toplevel)" "$MEM_HOME/guard/repos" && ok || ko "un0 repository kept in the list"
+[ -n "$(git config --global --get init.templateDir)" ] && ok || ko "un0 template kept while its hooks stay"
+grep -q 'could not write' "$S/un0.out" && ok || { ko "un0 write error reported"; cat "$S/un0.out"; }
+! grep -q 'no Python' "$S/un0.out" && ok || ko "un0 not taken for a missing Python"
+[ -f "$MEM_HOME/guard/mem-guard.sh" ] && grep -q 'mem-guard.sh' "$HOME/.codex/hooks.json" && ok || ko "un0 script kept while hooks use it"
 sh "$G" uninstall > "$S/un.out" 2>&1 || { ko "uninstall"; cat "$S/un.out"; }
 [ -z "$(git config --global --get init.templateDir)" ] && ok || ko "un template unset"
 git init -q "$S/r18" && [ ! -f "$S/r18/.git/hooks/commit-msg" ] && ok || ko "un new repositories get no hooks"

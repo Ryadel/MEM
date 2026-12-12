@@ -9,7 +9,7 @@ installed on the machine, the rule at the top of their instruction files.
 It changes files outside the repository and every repository it is installed into, so it is optional: nothing is
 installed until the user asks, on each machine, and `uninstall` takes all of it out again.
 
-- **version**: 1.5.0 (it continues the numbering of the guard script that core 1.4.2 shipped)
+- **version**: 1.5.1 (it continues the numbering of the guard script that core 1.4.2 shipped)
 - **provides**: `GUARD`
 - **subcommands**: `CHECK`, `INSTALL`, `REMOVE` - closed set
 - **precedence**: base
@@ -42,7 +42,10 @@ installed until the user asks, on each machine, and `uninstall` takes all of it 
 
 The guard never sets `core.hooksPath`: set globally, it silences every repository's own hooks, and hook managers
 refuse to install under it. Where a repository's hooks folder is versioned in its working tree, the guard writes
-nothing there, since that would change the project for everyone: it reports it, and the agent asks the user.
+nothing there, since that would change the project for everyone: it reports it, and the agent asks the user. Where
+`core.hooksPath` is already set globally — by the user or a hook manager — every repository without a hooks folder of
+its own uses that folder, so the guard there acts in all of them: it goes there only with `--template`, the same choice
+of every repository. Without it `install-repo` reports such a repository as missing and leaves the folder alone.
 
 A repository whose `MEM.config.md` sets `agent_credit: true`, committed and unchanged since, gets no git hooks:
 `install-repo` removes those a git template put there, and the hooks themselves let everything through in it. Where the
@@ -77,7 +80,8 @@ of a `mem-workspace` layout included. In the same round it asks:
 
 - **the git template** — whether repositories created or cloned later get the hooks at creation (`--template`).
   Without it they get them at their first session in a project with mem-guard active, or from `install-repo`. Once the
-  template holds the guard's hooks, every `install` keeps them current;
+  template holds the guard's hooks, every `install` keeps them current. When `core.hooksPath` is set globally, the same
+  answer puts the guard in that folder, for every repository — say so in the question;
 - **a setting that switches every hook off**, when one is set — Claude Code's or Factory Droid's
   `disableAllHooks: true`, Codex's `[features] hooks = false`: whether to set it back on (`--hooks-on`). The user may
   have switched it off for a reason; without their answer it stays, and `check` reports the guard's hooks as missing.
@@ -91,7 +95,8 @@ sh ~/.mem/guard/mem-guard.sh install-project
 ```
 
 `install` copies the script to `~/.mem/guard/mem-guard.sh` — always with `LF` line endings, whatever the checkout did
-to the copy in the knowledge base — then sets up the machine and the current repository. It backs up every settings
+to the copy in the knowledge base; a copy with `CRLF` runs anyway, under any `sh`, through a temporary `LF` copy of
+itself — then sets up the machine and the current repository. It backs up every settings
 file it changes under `~/.mem/guard/backups/`, merges instead of overwriting, and changes nothing that is already
 current. `install-project` writes tracked files: show the diff and commit it. Codex runs a new or changed hook only
 after the user trusts it with `/hooks` in Codex: say so.
@@ -138,11 +143,16 @@ While the guard is installed, the agent **must**:
 
 | Command | Takes out |
 |---|---|
-| `sh ~/.mem/guard/mem-guard.sh uninstall-repo [<repository>...]` | the git hooks of those repositories, giving back the hooks that were there before |
-| `sh ~/.mem/guard/mem-guard.sh uninstall-template` | the guard's hooks in the git template; `init.templateDir` too, when it is the guard's own template |
-| `sh ~/.mem/guard/mem-guard.sh uninstall` | everything: the agent hooks and plugins, the rule blocks (a file that held only the rule is deleted), the Claude Code notes, the template, the script, and the git hooks of every repository listed in `~/.mem/guard/repos` |
+| `sh ~/.mem/guard/mem-guard.sh uninstall-repo [<repository>...]` | the git hooks of those repositories, giving back the hooks that were there before. Linked worktrees share one hooks folder, so the other worktrees of a repository lose the guard too: the command names them. A repository that uses the global `core.hooksPath` is left alone: that folder serves every repository, and `uninstall-template` takes the guard out of it |
+| `sh ~/.mem/guard/mem-guard.sh uninstall-template` | the guard's hooks in the git template and in a global `core.hooksPath`; `init.templateDir` too, when it is the guard's own template |
+| `sh ~/.mem/guard/mem-guard.sh uninstall [<repository>...]` | everything: the agent hooks and plugins, the rule blocks (a file that held only the rule is deleted), the Claude Code notes, the template, the git hooks of every repository listed in `~/.mem/guard/repos` and of each one named, and last the script |
 
-Claude Code's attribution settings and the backups in `~/.mem/guard/backups/` stay. A repository the guard did not list
+The script goes only when everything else came out: when something cannot be changed — a settings file that cannot be
+written, one that is not valid JSON — `uninstall` reports it, exits 1 and keeps the script, which the hooks left behind
+still run; fix what it reports and run it again. The same holds for each hooks folder: while a hook there cannot be
+taken out, the folder keeps its copy of the script, the repository stays in `~/.mem/guard/repos`, and
+`init.templateDir` stays set for a template; the command exits 1. Claude Code's attribution settings and the backups in
+`~/.mem/guard/backups/` stay. A repository the guard did not list
 — created from the git template, or set up by core 1.4.2, which kept no list — keeps its hooks until `uninstall-repo`
 runs there. Then set mem-guard's `status` in `EXT.md` to `disabled`, so that the session check leaves the project's
 repositories alone and the installation is not proposed again; the rule in "Agent credit" still applies.

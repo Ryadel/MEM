@@ -24,7 +24,8 @@
 #   install-machine [--template] [--hooks-on]
 #                                    this script under ~/.mem/guard, agent hooks and settings, global instruction
 #                                    files, Claude Code project notes. --template: also the git template for
-#                                    repositories created later (kept up to date once there). --hooks-on: set back
+#                                    repositories created later, and a global core.hooksPath, which every
+#                                    repository uses (both kept up to date once there). --hooks-on: set back
 #                                    on a setting that switches every hook off (disableAllHooks, Codex's
 #                                    [features] hooks = false); without it such a setting is reported, not changed
 #   install-repo [REPO...]           the git hooks of each repository (default: the current one); in a repository
@@ -32,11 +33,13 @@
 #                                    removed instead (the hooks themselves let everything through there)
 #   install-project [REPO...]        the rule at the top of the agent instruction files a repository already has
 #                                    (tracked files: commit the change)
-#   uninstall-repo [REPO...]         remove the git hooks and give back the hooks that were there before
-#   uninstall-template               take the guard's hooks out of the git template; unset init.templateDir when it
-#                                    is the guard's own template
-#   uninstall                        everything install-machine added, and the git hooks of every repository the
-#                                    guard installed them into; settings backups are kept. For the user to run
+#   uninstall-repo [REPO...]         remove the git hooks and give back the hooks that were there before; linked
+#                                    worktrees share them, so they lose the guard too. Not a global core.hooksPath
+#   uninstall-template               take the guard's hooks out of the git template and of a global core.hooksPath;
+#                                    unset init.templateDir when it is the guard's own template
+#   uninstall [REPO...]              everything install-machine added, and the git hooks of every repository the
+#                                    guard installed them into, and of each REPO; settings backups are kept. The
+#                                    script itself stays while something could not be taken out. For the user to run
 #   scan FILE                        exit 1 when FILE (a commit message, a pull request body) credits an AI agent
 #   session-check --client NAME      for session-start hooks: refresh the current repository's git hooks where the
 #                                    guard belongs, keep the Claude Code notes, report what else is missing
@@ -48,8 +51,13 @@
 #
 # Environment: MEM_HOME (default ~/.mem), CLAUDE_CONFIG_DIR, CODEX_HOME, XDG_CONFIG_HOME, MEM_GUARD_PYTHON.
 # POSIX sh and the tools git already needs; Python only to merge agents' JSON settings (install-machine, uninstall).
+#
+# A copy with CRLF line endings (a Windows checkout) runs as an LF copy, since sh rejects the carriage returns: the two
+# lines below end with a comment, which takes a carriage return in, and run before any line that has to parse.
+case $(head -n 1 "$0" 2>/dev/null) in *"$(printf '\r')") t=$(mktemp) && tr -d '\r' < "$0" > "$t" && MEM_GUARD_LF_COPY=$t && export MEM_GUARD_LF_COPY && exec sh "$t" "$@" ;; esac #
+LF_COPY=${MEM_GUARD_LF_COPY:-}; unset MEM_GUARD_LF_COPY; [ -z "$LF_COPY" ] || trap 'rm -f "$LF_COPY"' EXIT #
 
-MEM_GUARD_VERSION=1.5.0
+MEM_GUARD_VERSION=1.5.1
 LC_ALL=C
 export LC_ALL
 PATH=$PATH:/usr/bin:/bin:/mingw64/bin   # a client may start sh.exe without Git's tools on PATH
@@ -211,7 +219,7 @@ cmd_pre_push() {
   since=${MEM_GUARD_SINCE:-0}
   me=$(git config --get user.email 2>/dev/null | lower)
   tmp=$(mktemp "${TMPDIR:-/tmp}/mem-guard.XXXXXX") || exit 1
-  trap 'rm -f "$tmp" "$tmp.c"' EXIT
+  trap 'rm -f "$tmp" "$tmp.c" ${LF_COPY:+"$LF_COPY"}' EXIT
   bad=0
   while read -r lref lsha rref rsha; do
     [ -n "${lsha:-}" ] || continue
@@ -465,6 +473,10 @@ hook_ok() {   # HOOKS NAME: the hook is exactly what install_hook would leave, b
 
 install_hooks_into() {   # HOOKS [TOP]: the two hooks and the script copy; TOP set when HOOKS may be in a working tree
   h=$1; top=${2:-}
+  if [ -n "$top" ] && [ -z "$TEMPLATE" ] && [ ! -f "$h/mem-guard.sh" ] && is_global_hooks "$h"; then
+    err "MISSING  $top: its hooks folder is the global core.hooksPath ($h), which every repository uses - the guard there would act in all of them: install-machine --template puts it there, if the user wants that"
+    return 1
+  fi
   if [ -n "$top" ]; then
     for n in commit-msg pre-push mem-guard.sh; do
       if in_worktree_unignored "$top" "$h/$n"; then
@@ -481,21 +493,48 @@ install_hooks_into() {   # HOOKS [TOP]: the two hooks and the script copy; TOP s
 
 repo_top() { git -C "${1:-.}" rev-parse --show-toplevel 2>/dev/null; }
 
+global_hooks() {   # the global core.hooksPath, as a path sh reads; status 1 when it is not set
+  gh=$(git config --global --type=path --get core.hooksPath 2>/dev/null) && [ -n "$gh" ] && posix_path "$gh"
+}
+
+is_global_hooks() {   # HOOKS: true when HOOKS is the global core.hooksPath, which every repository without its own uses
+  ghp=$(global_hooks) && same_dir "$1" "$ghp"
+}
+
+worktrees_of() {   # TOP: the checkouts that share TOP's git directory, TOP included, as repo_top prints them
+  git -C "$1" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' |
+    while IFS= read -r w; do repo_top "$w" 2>/dev/null || printf '%s\n' "$w"; done
+}
+
 remove_hooks() {   # HOOKS: take the guard out of a hooks folder, giving back the hooks that were there; prints "removed"
-  # when there was something to take out
-  rh=
+  # when there was something to take out. Status 1 when a hook could not be taken out or given back: the folder's copy
+  # of the script then stays, since a hook left there still runs it
+  rh=; rs=0
   for n in commit-msg pre-push; do
     f=$1/$n
-    [ -f "$f" ] || continue
+    if [ ! -f "$f" ]; then   # an earlier run took the guard's hook out but could not give the user's back: now
+      if [ -f "$f.mem-chained" ]; then
+        if mv -f "$f.mem-chained" "$f"; then rh=1; else rs=1; fi
+      fi
+      continue
+    fi
     if grep -q "$MARK dispatcher" "$f"; then
-      rm -f "$f"; rh=1
-      [ ! -f "$f.mem-chained" ] || mv -f "$f.mem-chained" "$f"
+      # The user's hook replaces the guard's in one rename, so that a failure leaves both where they were; with none
+      # to give back, the guard's hook is deleted.
+      if [ -f "$f.mem-chained" ]; then
+        if mv -f "$f.mem-chained" "$f" && [ ! -f "$f.mem-chained" ]; then rh=1; else rs=1; fi
+      elif rm -f "$f" && [ ! -f "$f" ]; then rh=1
+      else rs=1; fi
     elif grep -q "# >>> $MARK" "$f"; then
-      strip_inserted "$f" > "$f.mem-guard.tmp" && mv -f "$f.mem-guard.tmp" "$f" && chmod +x "$f"; rh=1
+      if strip_inserted "$f" > "$f.mem-guard.tmp" && mv -f "$f.mem-guard.tmp" "$f"; then chmod +x "$f"; rh=1
+      else rm -f "$f.mem-guard.tmp" 2>/dev/null; rs=1; fi
     fi
   done
-  [ ! -f "$1/mem-guard.sh" ] || { rm -f "$1/mem-guard.sh"; rh=1; }
+  if [ $rs = 0 ] && [ -f "$1/mem-guard.sh" ]; then
+    if rm -f "$1/mem-guard.sh" && [ ! -f "$1/mem-guard.sh" ]; then rh=1; else rs=1; fi
+  fi
   [ -z "$rh" ] || echo removed
+  return $rs
 }
 
 hooks_shared() {   # TOP HOOKS: true when HOOKS serves more than this checkout - linked worktrees share the common git
@@ -518,7 +557,9 @@ cmd_install_repo() {
       # them. There the hooks stay, and let everything through in this checkout, which they read at run time.
       if hooks_shared "$top" "$h"; then
         say "skipped  $top: MEM.config.md sets agent_credit: true; the guard's hooks in $h are kept, since other checkouts use that folder - they let everything through here"
-      elif [ -n "$(remove_hooks "$h")" ]; then forget_repo "$top"; say "skipped  $top: MEM.config.md sets agent_credit: true; the guard's hooks were removed"
+      elif ! out=$(remove_hooks "$h"); then
+        err "MISSING  $top: MEM.config.md sets agent_credit: true, but the guard's hooks could not be taken out of $h"; status=1
+      elif [ -n "$out" ]; then forget_repo "$top"; say "skipped  $top: MEM.config.md sets agent_credit: true; the guard's hooks were removed"
       else forget_repo "$top"; say "skipped  $top: MEM.config.md sets agent_credit: true"; fi
       continue
     fi
@@ -530,14 +571,36 @@ cmd_install_repo() {
   return $status
 }
 
-cmd_uninstall_repo() {
+cmd_uninstall_repo() {   # status 1 when hooks could not be taken out, 2 when a repository was skipped
+  failed=; skipped=
   [ $# -gt 0 ] || set -- .
   for r in "$@"; do
-    top=$(repo_top "$r") || { err "$r is not a git repository"; continue; }
-    remove_hooks "$(hooks_dir "$top")" > /dev/null
+    top=$(repo_top "$r") || { err "skipped  $r is not a git repository"; skipped=1; continue; }
+    h=$(hooks_dir "$top")
+    if is_global_hooks "$h"; then
+      err "skipped  $top: its hooks folder is the global core.hooksPath ($h), which every repository uses - uninstall-template takes the guard out of it"
+      skipped=1; continue
+    fi
+    if ! remove_hooks "$h" > /dev/null; then
+      # A hook left there still runs the folder's copy of the script: both stay, and so does the list entry.
+      err "MISSING  $top: the guard's git hooks could not be taken out of $h - fix what stops it and run uninstall-repo again"
+      failed=1; continue
+    fi
+    # Linked worktrees share one hooks folder: the guard leaves all of them, and the list forgets all of them.
+    others=
+    while IFS= read -r w; do   # not a pipe: others must survive the loop
+      [ -n "$w" ] || continue
+      forget_repo "$w"
+      [ "$w" = "$top" ] || others="${others:+$others, }$w"
+    done <<EOF
+$(worktrees_of "$top")
+EOF
     forget_repo "$top"
     say "removed  $top"
+    [ -z "$others" ] || say "note     the worktrees sharing its hooks lose the guard too: $others"
   done
+  if [ -n "$failed" ]; then return 1; elif [ -n "$skipped" ]; then return 2; fi
+  return 0
 }
 
 remember_repo() {   # TOP: listed in $REPOS, so that uninstall finds it
@@ -900,6 +963,11 @@ for i in range(0, len(items) - 2, 3):
             raw = handle.read()
     except FileNotFoundError:
         raw = b""
+    except OSError as error:
+        print("MISSING  %s hooks %s: could not read it (%s)" % (client, path, error),
+              file=sys.stdout if mode == "check" else sys.stderr)
+        status = 11
+        continue
     text = raw.decode("utf-8-sig", errors="replace")
     if mode == "uninstall" and not raw:
         continue
@@ -954,14 +1022,23 @@ for i in range(0, len(items) - 2, 3):
     if "\r\n" in text:
         out = out.replace("\n", "\r\n")
     encoded = (b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b"") + out.encode("utf-8")
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    if raw:
-        os.makedirs(backups, exist_ok=True)
-        shutil.copyfile(path, os.path.join(backups, client + "-" + os.path.basename(path)))
     temporary = path + ".mem-guard.tmp"
-    with open(temporary, "wb") as handle:
-        handle.write(encoded)
-    os.replace(temporary, path)
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        if raw:
+            os.makedirs(backups, exist_ok=True)
+            shutil.copyfile(path, os.path.join(backups, client + "-" + os.path.basename(path)))
+        with open(temporary, "wb") as handle:
+            handle.write(encoded)
+        os.replace(temporary, path)
+    except OSError as error:   # reported here: any other exit would read as a missing interpreter
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        print("MISSING  %s hooks %s: could not write it (%s); not changed" % (client, path, error), file=sys.stderr)
+        status = 11
+        continue
     print("updated " + path)
     for note in notes:
         print("note     %s: %s" % (path, note))
@@ -1056,15 +1133,25 @@ template_has_guard() { t=$(template_dir) && [ -n "$t" ] && [ -f "$t/hooks/mem-gu
 
 same_dir() { [ -d "$1" ] && [ -d "$2" ] && [ "$(cd "$1" && pwd -P)" = "$(cd "$2" && pwd -P)" ]; }
 
-cmd_uninstall_template() {
+cmd_uninstall_template() {   # status 1 when hooks could not be taken out: what holds them stays as it is
+  ts=0
+  if ghp=$(global_hooks); then
+    if ! out=$(remove_hooks "$ghp"); then
+      err "MISSING  the guard's hooks could not be taken out of the global core.hooksPath $ghp"; ts=1
+    elif [ -n "$out" ]; then say "removed  the guard's hooks from the global core.hooksPath $ghp"; fi
+  fi
   t=$(template_dir)
-  if [ -z "$t" ]; then say "ok       no git template is set"; return 0; fi
-  [ -z "$(remove_hooks "$t/hooks")" ] || say "removed  the guard's hooks from the git template $t"
+  if [ -z "$t" ]; then say "ok       no git template is set"; return $ts; fi
+  if ! out=$(remove_hooks "$t/hooks"); then
+    err "MISSING  the guard's hooks could not be taken out of the git template $t; init.templateDir left as it is"
+    return 1
+  fi
+  [ -z "$out" ] || say "removed  the guard's hooks from the git template $t"
   if same_dir "$t" "$GUARD_HOME/git-template"; then
     git config --global --unset init.templateDir && say "removed  init.templateDir (the guard's own template)"
     rm -rf "$GUARD_HOME/git-template"
   fi
-  return 0
+  return $ts
 }
 
 # --- install, check, session-check -----------------------------------------------------------------------------------
@@ -1082,11 +1169,16 @@ cmd_install_machine() {
   # or not.
   if [ -n "$TEMPLATE" ] || template_has_guard; then install_template || status=1
   else say "note     git template not installed: repositories created or cloned later get the hooks at their first session with mem-guard, or with install-repo (install-machine --template adds them at creation)"; fi
-  gh=$(git config --global --type=path --get core.hooksPath 2>/dev/null) && [ -n "$gh" ] && {
-    say "note     core.hooksPath is set globally ($gh): every repository uses it, so the guard goes there too"
-    out=$(install_hooks_into "$(posix_path "$gh")") || status=1
-    [ -z "$out" ] || printf '%s\n' "$out" | sed "s|^|$gh: |"
-  }
+  # A global core.hooksPath serves every repository that has no hooks folder of its own: the guard goes there only
+  # with --template, the same choice of every repository, and is kept current once there.
+  if ghp=$(global_hooks); then
+    if [ -n "$TEMPLATE" ] || [ -f "$ghp/mem-guard.sh" ]; then
+      out=$(install_hooks_into "$ghp") || status=1
+      [ -z "$out" ] || printf '%s\n' "$out" | sed "s|^|$ghp: |"
+    else
+      say "note     core.hooksPath is set globally ($ghp) and every repository uses it: no repository gets the git hooks unless the user chooses all of them (install-machine --template)"
+    fi
+  fi
   set --   # the clients with JSON settings, merged by one Python run
   while IFS='|' read -r id dir hooks kind rules; do   # not a pipe: status must survive the loop
     [ -d "$dir" ] || continue
@@ -1123,24 +1215,31 @@ EOF
 
 cmd_uninstall() {   # everything install-machine and install-repo added; backups stay in $GUARD_HOME/backups
   status=0
-  for r in "$@"; do cmd_uninstall_repo "$r" || status=1; done
-  if [ -f "$REPOS" ]; then
+  for r in "$@"; do   # a repository skipped (not one, or the global core.hooksPath) is reported and is no failure
+    cmd_uninstall_repo "$r"; [ $? != 1 ] || status=1
+  done
+  if [ -f "$REPOS" ]; then   # a repository whose hooks could not be taken out stays listed, for the next run
+    : > "$REPOS.left"
     while IFS= read -r top; do
       [ -n "$top" ] && [ -d "$top" ] || continue
       h=$(hooks_dir "$top" 2>/dev/null) || continue
-      [ -z "$(remove_hooks "$h")" ] || say "removed  $top: git hooks"
+      if out=$(remove_hooks "$h"); then [ -z "$out" ] || say "removed  $top: git hooks"
+      else
+        err "MISSING  $top: the guard's git hooks could not be taken out of $h"
+        printf '%s\n' "$top" >> "$REPOS.left"; status=1
+      fi
     done < "$REPOS"
-    rm -f "$REPOS"
+    if [ -s "$REPOS.left" ]; then mv -f "$REPOS.left" "$REPOS"; else rm -f "$REPOS" "$REPOS.left"; fi
   fi
-  cmd_uninstall_template
-  gh=$(git config --global --type=path --get core.hooksPath 2>/dev/null) && [ -n "$gh" ] &&
-    [ -n "$(remove_hooks "$(posix_path "$gh")")" ] && say "removed  the guard's hooks from the global core.hooksPath $gh"
+  cmd_uninstall_template || status=1
   set --
   while IFS='|' read -r id dir hooks kind rules; do
     [ -d "$dir" ] || continue
     case $kind in
       claude|keyed|bare|cursor) [ ! -f "$hooks" ] || set -- "$@" "$id" "$(native "$hooks")" "$kind" ;;
-      plugin) if [ -f "$hooks" ] && grep -qF "$MARK" "$hooks"; then rm -f "$hooks" && echo "removed $hooks"; fi ;;
+      plugin) if [ -f "$hooks" ] && grep -qF "$MARK" "$hooks"; then
+                if rm -f "$hooks"; then echo "removed $hooks"; else status=1; fi
+              fi ;;
     esac
     case $rules in
       -) ;;
@@ -1158,7 +1257,10 @@ EOF
     fi
     [ $r = 0 ] || status=1
   fi
-  if [ -f "$GUARD" ]; then rm -f "$GUARD" && echo "removed $GUARD"; fi
+  # The agents' hooks run this copy: it goes last, and only when nothing above was left behind.
+  if [ $status != 0 ]; then
+    [ ! -f "$GUARD" ] || say "kept     $GUARD: something above could not be taken out and may still run it - fix what is reported and run uninstall again"
+  elif [ -f "$GUARD" ]; then rm -f "$GUARD" && echo "removed $GUARD"; fi
   say "note     Claude Code's attribution settings are left as they are; settings backups stay in $GUARD_HOME/backups"
   say "note     a repository the guard never listed (one created from the git template, or installed by version 1.4.2) keeps its hooks: run uninstall-repo there"
   return $status
@@ -1186,9 +1288,11 @@ check_machine() {   # prints one line per item; ok / MISSING / note
   if [ -z "$t" ] || [ ! -f "$t/hooks/mem-guard.sh" ]; then say "note     git template: not installed (optional: install-machine --template)"
   elif hook_ok "$t/hooks" commit-msg && hook_ok "$t/hooks" pre-push; then say "ok       git template $t"
   else say "MISSING  git template $t has no current guard hooks"; fi
-  gh=$(git config --global --type=path --get core.hooksPath 2>/dev/null) && [ -n "$gh" ] && {
-    if hook_ok "$(posix_path "$gh")" commit-msg && hook_ok "$(posix_path "$gh")" pre-push; then say "ok       global core.hooksPath $gh"
-    else say "MISSING  global core.hooksPath $gh has no current guard hooks"; fi; }
+  if ghp=$(global_hooks); then   # optional too: every repository at once
+    if [ ! -f "$ghp/mem-guard.sh" ]; then say "note     global core.hooksPath $ghp: no guard hooks (optional, for every repository: install-machine --template)"
+    elif hook_ok "$ghp" commit-msg && hook_ok "$ghp" pre-push; then say "ok       global core.hooksPath $ghp"
+    else say "MISSING  global core.hooksPath $ghp has no current guard hooks"; fi
+  fi
   set --
   while IFS='|' read -r id dir hooks kind rules; do
     [ -d "$dir" ] || continue
